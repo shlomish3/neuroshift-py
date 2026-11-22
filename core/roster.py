@@ -16,7 +16,12 @@ from typing import List, Set, Dict
 import pandas as pd
 
 from core.data import backend_tables
-from core.holiday_utils import effective_weekday_letter, holiday_eve_names_from_tables, holiday_names_from_tables
+from core.holiday_utils import (
+    effective_weekday_letter,
+    holiday_eve_names_from_tables,
+    holiday_names_from_tables,
+    holiday_no_eve_dates_from_tables,
+)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -38,6 +43,7 @@ SHIFT_TYPES: List[str] = []
 POST_DATES: Set[date] = set()
 HOLIDAY_NAMES: Dict[date, str] = {}
 HOLIDAY_EVE_NAMES: Dict[date, str] = {}
+HOLIDAY_NO_EVE_DATES: Set[date] = set()
 
 HEB_WEEKDAYS: List[str] = ["ב", "ג", "ד", "ה", "ו", "ש", "א"]   # Mon … Sun
 
@@ -55,7 +61,8 @@ def _ensure_roster_tables_loaded() -> None:
 
     This avoids contacting Google during module import.
     """
-    global _tables, NEEDED_DF, SHIFT_TYPES, POST_DATES, HOLIDAY_NAMES, HOLIDAY_EVE_NAMES
+    global _tables, NEEDED_DF, SHIFT_TYPES, POST_DATES
+    global HOLIDAY_NAMES, HOLIDAY_EVE_NAMES, HOLIDAY_NO_EVE_DATES
 
     if _tables is not None:
         return
@@ -74,6 +81,7 @@ def _ensure_roster_tables_loaded() -> None:
     )
     HOLIDAY_NAMES = holiday_names_from_tables(_tables)
     HOLIDAY_EVE_NAMES = holiday_eve_names_from_tables(_tables)
+    HOLIDAY_NO_EVE_DATES = holiday_no_eve_dates_from_tables(_tables)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -110,7 +118,12 @@ def template_for_month(
     rows = []
     for d in (first + timedelta(days=i) for i in range((last - first).days + 1)):
         display_wd = HEB_WEEKDAYS[d.isoweekday() - 1]  # actual Hebrew weekday letter
-        wd = effective_weekday_letter(d, HOLIDAY_NAMES, HOLIDAY_EVE_NAMES)
+        wd = effective_weekday_letter(
+            d,
+            HOLIDAY_NAMES,
+            HOLIDAY_EVE_NAMES,
+            HOLIDAY_NO_EVE_DATES,
+        )
 
         for shift in SHIFT_TYPES:
             # ── 1. base 'Needed' from the required-sheet ───────────────

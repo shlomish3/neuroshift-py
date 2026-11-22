@@ -36,6 +36,30 @@ class FixedAssignmentTests(unittest.TestCase):
         )
         self.assertEqual(result[(date(2026, 8, 1), KONEN_MION_SHIFT)], ["Senior A"])
 
+    def test_fixed_day_assignment_before_no_eve_rest_is_kept(self) -> None:
+        fixed = pd.DataFrame([
+            {
+                "סוג משמרת": "מיון",
+                "התחלה": "26/10/2026",
+                "סיום": "26/10/2026",
+                "שם": "Resident A",
+            },
+        ])
+        holidays = pd.DataFrame([
+            {
+                "תאריך": "27/10/2026",
+                "חג": "יום הבחירות",
+                "סוג": "חופש ללא ערב חג",
+            },
+        ])
+
+        result = fixed_lookup(
+            "2026-10",
+            {"fixed_assign": fixed, "holidays": holidays},
+        )
+
+        self.assertEqual(result[(date(2026, 10, 26), "מיון")], ["Resident A"])
+
     @patch("core.assign_utils.unavail_lookup", return_value={})
     def test_availability_filter_returns_canonical_fixed_key(self, _mock: object) -> None:
         result = filter_fixed_by_availability(

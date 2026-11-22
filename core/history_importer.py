@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 import re
 from typing import Callable, Dict, Iterable, Sequence
@@ -11,7 +11,11 @@ import pandas as pd
 
 from core import data
 from core.export.excel import SHIFT_ORDER
-from core.holiday_utils import holiday_names_from_tables
+from core.holiday_utils import (
+    holiday_names_from_tables,
+    holiday_no_eve_dates_from_tables,
+    is_holiday_eve_date,
+)
 
 
 MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
@@ -234,8 +238,10 @@ def summarize_history(
     history_df: pd.DataFrame,
     month: str,
     holiday_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> pd.DataFrame:
     holiday_names = holiday_names or {}
+    holiday_no_eve_dates = set(holiday_no_eve_dates or ())
     names = sorted(history_df["Name"].dropna().astype(str).unique()) if not history_df.empty else []
 
     stats = {
@@ -262,7 +268,11 @@ def summarize_history(
             s["SaturdayShifts"] += 1
         if d.weekday() in (4, 5):
             s["WeekendShifts"] += 1
-        if d + timedelta(days=1) in holiday_names:
+        if is_holiday_eve_date(
+            d,
+            holiday_names,
+            holiday_no_eve_dates=holiday_no_eve_dates,
+        ):
             s["HolidayEveShifts"] += 1
         if d in holiday_names:
             s["HolidayShifts"] += 1
@@ -300,7 +310,13 @@ def import_finalized_roster(
         progress_callback(78, "מסכם חודש")
     tables = data.backend_tables()
     holiday_names = holiday_names_from_tables(tables)
-    summary_df = summarize_history(history_df, month_name, holiday_names)
+    holiday_no_eve_dates = holiday_no_eve_dates_from_tables(tables)
+    summary_df = summarize_history(
+        history_df,
+        month_name,
+        holiday_names,
+        holiday_no_eve_dates,
+    )
 
     if progress_callback:
         progress_callback(88, "שומר ל-Google Sheets")

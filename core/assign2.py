@@ -18,6 +18,7 @@ External contracts
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from typing import Callable, Dict, Mapping, NamedTuple, Set
 
@@ -63,12 +64,21 @@ from core.holiday_utils import (
     effective_weekday_letter,
     holiday_eve_names_from_tables,
     holiday_names_from_tables,
+    holiday_no_eve_dates_from_tables,
 )
 from core.scheduling_exceptions import (
     ResidentConsecutiveNightException,
     derive_fixed_resident_consecutive_night_exceptions,
     resident_consecutive_night_allowed,
     serialize_resident_consecutive_night_exceptions,
+)
+from core.resident_limits import (
+    RESIDENT_NIGHT_CAP_RULE_SHIFT,
+    assert_resident_night_caps,
+    combined_resident_night_limits,
+    resident_night_cap_allows,
+    resident_night_minimums_preserved,
+    resident_night_minimum_shortfalls,
 )
 
 if len(sys.argv) > 1:
@@ -134,6 +144,37 @@ EEG_SOFT_CAPS = {
 RESIDENT_NIGHT_EXTRA_CAPACITY = {
     "\u05d7\u05d3\u05d9\u05d2'\u05d4": 1,
 }
+# Compatibility defaults; explicit combined-cap rows in כללים אישיים override them.
+RESIDENT_NIGHT_MONTHLY_CAPS = {
+    "\u05d7\u05d3\u05d9\u05d2'\u05d4": 5,
+}
+
+
+def _resident_night_monthly_cap_allows(
+    name: str,
+    shift_type: str,
+    current_resident_night_count: int,
+    *,
+    caps: Mapping[str, int] | None = None,
+) -> bool:
+    """Apply this run's sheet caps, retaining legacy defaults for old callers."""
+    return resident_night_cap_allows(
+        name,
+        shift_type,
+        current_resident_night_count,
+        RESIDENT_NIGHT_MONTHLY_CAPS if caps is None else caps,
+    )
+
+
+def _per_request_search_budget_allows(
+    evaluations: Counter,
+    request_key: tuple[str, date],
+    max_evaluations: int,
+) -> bool:
+    """Bound each request separately so an earlier request cannot starve later ones."""
+
+    evaluations[request_key] += 1
+    return evaluations[request_key] <= max_evaluations
 
 
 class ResidentNightMetrics(NamedTuple):
@@ -177,25 +218,27 @@ RESIDENT_PRIORITY_LABELS_HE = {
 }
 
 RotationPullBalanceKey = tuple[int, int, int, int, int, str]
-RotationReservePickPrefix = tuple[int, int, int, int, int, int, str]
+RotationReservePickPrefix = tuple[int, int, int, int, int, int, int, str]
 
 
 def _rotation_reserve_pick_prefix(
     is_rotation_reserve: bool,
+    has_same_day_resident_night: bool = False,
     balance_key: RotationPullBalanceKey | None = None,
 ) -> RotationReservePickPrefix:
     """Keep fixed rotation workers behind every ordinary legal candidate.
 
     Rotation balancing is meaningful only after the ordinary candidate pool is
-    exhausted.  The leading flag guarantees that even a balance-improving pull
-    from ``רוטציה`` cannot outrank a non-rotation worker.
+    exhausted.  Among unavoidable reserve pulls, keep a resident who also has
+    ``ת.מיון`` or ``ת.מיון 2`` that day in rotation when another reserve is
+    available, then apply the existing monthly rotation-balance key.
     """
 
     if not is_rotation_reserve:
-        return (0, 0, 0, 0, 0, 0, "")
+        return (0, 0, 0, 0, 0, 0, 0, "")
     if balance_key is None:
         raise ValueError("Rotation reserve candidates require a balance key")
-    return (1, *balance_key)
+    return (1, int(has_same_day_resident_night), *balance_key)
 
 
 def _preferred_request_removal_penalty(strength: int, weekday: int) -> int:
@@ -285,6 +328,7 @@ def _preferred_seed_block_cause(blocks: list[str]) -> dict[str, str]:
         "adjacent-fixed-night",
         "adjacent-history-night",
         "same-day-resident-night",
+        "resident-monthly-cap",
         "resident-daily-limit",
         "illegal-same-day-pair",
         "adjacent-earlier-preference",
@@ -307,6 +351,7 @@ def _preferred_seed_block_cause(blocks: list[str]) -> dict[str, str]:
         "adjacent-fixed-night",
         "adjacent-history-night",
         "same-day-resident-night",
+        "resident-monthly-cap",
         "resident-daily-limit",
         "illegal-same-day-pair",
         "fixed-slot-full",
@@ -353,6 +398,33 @@ def _adjacent_fixed_night_resolution(
     if exception_allowed:
         return "keep_both"
     if current_is_fixed and not previous_is_fixed:
+        return "remove_previous"
+    return "remove_current"
+
+
+def _adjacent_resident_night_resolution(
+    *,
+    previous_is_protected: bool,
+    current_is_protected: bool,
+    exception_allowed: bool,
+    previous_request_strength: int = 0,
+    current_request_strength: int = 0,
+) -> str:
+    """Choose which side of an illegal adjacent-night pair must yield.
+
+    Hard protection is considered first. When both assignments are movable,
+    preserve the stronger preferred-date request instead of mechanically
+    deleting the later night. Equal-strength pairs retain the historical,
+    deterministic behavior of removing the current/later assignment.
+    """
+
+    if exception_allowed:
+        return "keep_both"
+    if current_is_protected and not previous_is_protected:
+        return "remove_previous"
+    if previous_is_protected:
+        return "remove_current"
+    if current_request_strength > previous_request_strength:
         return "remove_previous"
     return "remove_current"
 
@@ -542,6 +614,55 @@ def _weekend_konen_target_names_for_row(
     return target
 
 
+def _senior_on_call_month_objective_from_counts(
+    counts: Mapping[str, int],
+    pool: Set[str],
+) -> tuple[int, int, int]:
+    """Protect Shimon's target, then balance the remaining senior pool."""
+
+    regular_pool = pool - {SHIMON_NAME}
+    regular_values = [int(counts.get(name, 0)) for name in regular_pool]
+    spread = (
+        max(regular_values) - min(regular_values)
+        if regular_values
+        else 0
+    )
+    square = sum(value * value for value in regular_values)
+    shimon_gap = (
+        abs(int(counts.get(SHIMON_NAME, 0)) - SHIMON_KONEN_TARGET)
+        if SHIMON_NAME in pool
+        else 0
+    )
+    return (shimon_gap, spread, square)
+
+
+def _senior_on_call_balance_satisfied(
+    counts: Mapping[str, int],
+    pool: Set[str],
+) -> bool:
+    """Return whether the protected monthly senior targets are satisfied."""
+
+    shimon_gap, spread, _ = _senior_on_call_month_objective_from_counts(
+        counts,
+        pool,
+    )
+    return shimon_gap == 0 and spread <= 1
+
+
+def _senior_on_call_change_preserves_priorities(
+    current_month: tuple[int, int, int],
+    current_preferred: tuple[int, ...],
+    candidate_month: tuple[int, int, int],
+    candidate_preferred: tuple[int, ...],
+) -> bool:
+    """Keep monthly balance and preferred-date coverage from regressing."""
+
+    return (
+        candidate_month <= current_month
+        and candidate_preferred <= current_preferred
+    )
+
+
 def _senior_friday_assignment_priority(
     projected_fridays: int,
     pairing_rank: int,
@@ -660,9 +781,15 @@ def _parse_personal_rules(frame: pd.DataFrame) -> list[dict[str, object]]:
     if frame is None or frame.empty:
         return []
     normalized = frame.rename(columns={c: _norm_rule_text(c) for c in frame.columns})
+    name_col = "שם" if "שם" in normalized.columns else "What" if "What" in normalized.columns else None
+    if name_col is None:
+        raise ValueError(
+            "כללים אישיים requires a 'שם' worker-name column "
+            "(legacy 'What' is accepted temporarily)"
+        )
     rules: list[dict[str, object]] = []
     for _, row in normalized.iterrows():
-        name = _norm_rule_text(row.get("שם"))
+        name = _norm_rule_text(row.get(name_col))
         shift = _norm_rule_text(row.get("שיבוץ"))
         if not name or not shift:
             continue
@@ -676,6 +803,26 @@ def _parse_personal_rules(frame: pd.DataFrame) -> list[dict[str, object]]:
             "weekday": _rule_weekday(row.get("יום")),
         })
     return rules
+
+
+def _personal_rule_assignment_count(
+    rule: Mapping[str, object],
+    daily_assignments: Mapping[date, Mapping[str, Set[str]]],
+) -> int:
+    """Count one personal-rule row only on the weekday that row defines."""
+
+    name = str(rule.get("name") or "")
+    shift = str(rule.get("shift") or "")
+    weekday = rule.get("weekday")
+    if not name or not shift:
+        return 0
+    return sum(
+        len(by_name.get(name, set()).intersection(RESIDENT_NIGHT_SHIFTS))
+        if shift == RESIDENT_NIGHT_CAP_RULE_SHIFT
+        else int(shift in by_name.get(name, set()))
+        for assignment_date, by_name in daily_assignments.items()
+        if (weekday is None or assignment_date.weekday() == weekday)
+    )
 
 
 def _previous_month_duty_summary(
@@ -1125,7 +1272,18 @@ def auto_assign(
     tbl = backend_tables()
     print("[auto-assign] Sheets loaded")
     report_progress(3, "טוען אילוצים")
+    raw_personal_rules = tbl.get("personal_rules", pd.DataFrame())
+    workers = tbl["workers"]
+    worker_name_column = "שם" if "שם" in workers.columns else workers.columns[0]
+    resident_night_limits = combined_resident_night_limits(
+        raw_personal_rules,
+        defaults=RESIDENT_NIGHT_MONTHLY_CAPS,
+        worker_names={_norm_rule_text(name) for name in workers[worker_name_column]},
+    )
+    resident_night_monthly_caps = resident_night_limits.maximums
+    resident_night_monthly_minimums = resident_night_limits.minimums
     personal_rules = _parse_personal_rules(tbl.get("personal_rules", pd.DataFrame()))
+    logger.info("Combined monthly resident-night limits: minimums=%s maximums=%s", resident_night_monthly_minimums, resident_night_monthly_caps)
 
     # 1. clinic needs from hospital calendar -----------------------------
     try:
@@ -1312,7 +1470,7 @@ def auto_assign(
         )
 
     def get_eligible_workers(**kwargs: object) -> list[str]:
-        """Apply this run's fixed-pair exceptions to every eligibility pass."""
+        """Apply this run's assignment limits to every fill pass."""
 
         eligible = _get_eligible_workers(
             **kwargs,
@@ -1332,6 +1490,9 @@ def auto_assign(
                 name
                 for name in eligible
                 if not _blocked_by_tomorrow_fixed_resident_night(name, shift_date)
+                and _resident_night_monthly_cap_allows(
+                    name, shift_type, month_counts[name], caps=resident_night_monthly_caps,
+                )
             ]
         return eligible
 
@@ -1410,6 +1571,7 @@ def auto_assign(
     # ─── write the fixed staff into the roster ───
     fixed_assignment_keys: set[tuple[date, str, str]] = set()
     mandatory_personal_assignment_keys: set[tuple[date, str, str]] = set()
+    fixed_resident_night_counts: Counter = Counter()
     for idx, row in roster.iterrows():
         key      = (date.fromisoformat(row["Date"]), row["Shift"])
         fx_names = fixed.get(key, [])
@@ -1484,7 +1646,21 @@ def auto_assign(
                 )
                 continue
 
+            if not _resident_night_monthly_cap_allows(
+                doc,
+                str(row["Shift"]),
+                fixed_resident_night_counts[doc],
+                caps=resident_night_monthly_caps,
+            ):
+                logger.warning(
+                    "Fixed %s %s – %s skipped (resident monthly night cap)",
+                    row.Date, row.Shift, doc,
+                )
+                continue
+
             pruned.append(doc)
+            if row["Shift"] in RESIDENT_NIGHT_SHIFTS:
+                fixed_resident_night_counts[doc] += 1
 
         fx_names = pruned
         if not fx_names:
@@ -1726,10 +1902,16 @@ def auto_assign(
     # covering the 1st through the 28th. Later dates vary by month length.
     rotation_holiday_names = holiday_names_from_tables(tbl)
     rotation_holiday_eve_names = holiday_eve_names_from_tables(tbl)
+    rotation_holiday_no_eve_dates = holiday_no_eve_dates_from_tables(tbl)
     rotation_month_anchor_dates = {
         d for d in month_dates
         if d.day <= 28
-        and effective_weekday_letter(d, rotation_holiday_names, rotation_holiday_eve_names)
+        and effective_weekday_letter(
+            d,
+            rotation_holiday_names,
+            rotation_holiday_eve_names,
+            rotation_holiday_no_eve_dates,
+        )
         not in {"ו", "ש"}
     }
     fixed_rotation_dates_by_name: dict[str, set[date]] = defaultdict(set)
@@ -1835,26 +2017,37 @@ def auto_assign(
         return [
             rule for rule in personal_rules
             if rule.get("name") == name
-            and rule.get("shift") == shift_type
+            and (
+                rule.get("shift") == shift_type
+                or (rule.get("shift") == RESIDENT_NIGHT_CAP_RULE_SHIFT and shift_type in RESIDENT_NIGHT_SHIFTS)
+            )
             and rule.get("staffing") == staffing
             and _rule_matches_date(rule, shift_date)
         ]
 
-    def _personal_shift_max(name: str, shift_type: str, shift_date: date) -> int | None:
-        caps = [
-            int(rule["max"])
-            for rule in _matching_personal_rules(name, shift_type, shift_date)
-            if rule.get("max") is not None
-        ]
-        if caps:
-            return min(caps)
-        if shift_type == "EEG":
-            return EEG_SOFT_CAPS.get(name)
-        return None
+    def _personal_rule_current_count(rule: Mapping[str, object]) -> int:
+        if rule.get("shift") == RESIDENT_NIGHT_CAP_RULE_SHIFT:
+            return month_counts[str(rule.get("name") or "")]
+        return _personal_rule_assignment_count(rule, daily_assignments)
 
     def _personal_under_max(name: str, shift_type: str, shift_date: date) -> bool:
-        cap = _personal_shift_max(name, shift_type, shift_date)
-        return cap is None or personal_assignment_counts[(name, shift_type)] < cap
+        if not _resident_night_monthly_cap_allows(
+            name,
+            shift_type,
+            month_counts[name],
+            caps=resident_night_monthly_caps,
+        ):
+            return False
+        matching_rules = _matching_personal_rules(name, shift_type, shift_date)
+        capped_rules = [rule for rule in matching_rules if rule.get("max") is not None]
+        if capped_rules:
+            return all(
+                _personal_rule_current_count(rule) < int(rule["max"])
+                for rule in capped_rules
+            )
+        if shift_type == "EEG" and name in EEG_SOFT_CAPS:
+            return personal_assignment_counts[(name, shift_type)] < EEG_SOFT_CAPS[name]
+        return True
 
     def _personal_rule_key(name: str, shift_type: str, shift_date: date) -> tuple[int, int, int]:
         rules = _matching_personal_rules(name, shift_type, shift_date)
@@ -1866,7 +2059,7 @@ def auto_assign(
             condition = str(rule.get("condition") or "")
             minimum = int(rule.get("min") or 0)
             maximum = rule.get("max")
-            count = personal_assignment_counts[(name, shift_type)]
+            count = _personal_rule_current_count(rule)
             if condition == "חובה":
                 rank = 0 if count < minimum else 2
             elif condition == "אם אפשר":
@@ -2024,6 +2217,13 @@ def auto_assign(
             )
         ):
             return False
+        if not _resident_night_monthly_cap_allows(
+            name,
+            shift_type,
+            month_counts[name],
+            caps=resident_night_monthly_caps,
+        ):
+            return False
         if eligibility_reason(name, shift_date.isoformat(), shift_type) is not None:
             return False
         if (
@@ -2063,6 +2263,8 @@ def auto_assign(
             return False
 
         today_set = daily_assignments.get(shift_date, {}).get(name, set())
+        if shift_type in RESIDENT_NIGHT_SHIFTS:
+            today_set = _el.effective_same_day_shifts_for_resident_night(today_set)
         senior = _is_senior_name(name)
 
         if name == SHIMON_NAME and shift_type == YOEATZIM_SHIFT and shift_date.weekday() != 4:
@@ -2946,9 +3148,16 @@ def auto_assign(
     def _rotation_pick_prefix(
         name: str,
         rotation_elig_set: set[str],
+        shift_date: date,
         rotation_counts: Counter | None = None,
     ) -> RotationReservePickPrefix:
         is_rotation_reserve = name in rotation_elig_set
+        has_same_day_resident_night = bool(
+            is_rotation_reserve
+            and daily_assignments.get(shift_date, {}).get(name, set()).intersection(
+                RESIDENT_NIGHT_SHIFTS
+            )
+        )
         balance_key = (
             _rotation_pull_balance_key(name, rotation_counts)
             if is_rotation_reserve
@@ -2956,6 +3165,7 @@ def auto_assign(
         )
         return _rotation_reserve_pick_prefix(
             is_rotation_reserve,
+            has_same_day_resident_night,
             balance_key,
         )
 
@@ -3110,28 +3320,53 @@ def auto_assign(
                         # will be offered to another resident during refill.
                         continue
 
-                fixed_current_resident_nights = {
+                current_resident_nights = {
                     shift
                     for shift in tomorrow_work.intersection(RESIDENT_NIGHT_SHIFTS)
-                    if (d, shift, name) in fixed_assignment_keys
                 }
                 removed_previous_nights = 0
-                if previous_nights and fixed_current_resident_nights:
+                if previous_nights and current_resident_nights:
                     exception_allowed = resident_consecutive_night_allowed(
                         allowed_consecutive_resident_nights,
                         name,
                         previous_date,
                         d,
                     )
+                    protected_current_shifts = {
+                        shift
+                        for shift in current_resident_nights
+                        if _resident_assignment_is_protected(d, shift, name)
+                    }
+                    current_shift = min(
+                        protected_current_shifts or current_resident_nights
+                    )
+                    current_is_protected = bool(protected_current_shifts)
+                    current_request_strength = (
+                        _preferred_night_strength(name, d)
+                        if _is_preferred_night_assignment(name, current_shift, d)
+                        else 0
+                    )
                     for previous_shift in sorted(previous_nights):
-                        resolution = _adjacent_fixed_night_resolution(
-                            previous_is_fixed=(
-                                previous_date,
-                                previous_shift,
+                        previous_is_protected = _resident_assignment_is_protected(
+                            previous_date,
+                            previous_shift,
+                            name,
+                        )
+                        previous_request_strength = (
+                            _preferred_night_strength(name, previous_date)
+                            if _is_preferred_night_assignment(
                                 name,
-                            ) in fixed_assignment_keys,
-                            current_is_fixed=True,
+                                previous_shift,
+                                previous_date,
+                            )
+                            else 0
+                        )
+                        resolution = _adjacent_resident_night_resolution(
+                            previous_is_protected=previous_is_protected,
+                            current_is_protected=current_is_protected,
                             exception_allowed=exception_allowed,
+                            previous_request_strength=previous_request_strength,
+                            current_request_strength=current_request_strength,
                         )
                         if resolution != "remove_previous":
                             continue
@@ -3140,25 +3375,37 @@ def auto_assign(
                             previous_shift,
                             previous_date,
                         ):
-                            preferred_night_seed_blocks[(name, previous_date)] = {
-                                "reason_code": "hard_rule",
-                                "block": "tomorrow-fixed-night",
-                            }
+                            if current_is_protected:
+                                preferred_night_seed_blocks[(name, previous_date)] = {
+                                    "reason_code": "hard_rule",
+                                    "block": "tomorrow-fixed-night",
+                                }
+                            else:
+                                preferred_night_loss_detail.setdefault(
+                                    (name, previous_date), {}
+                                )["replacement_date"] = d.isoformat()
                         _remove_from_roster(previous_date, previous_shift, name)
+                        fixed_assignment_keys.discard(
+                            (previous_date, previous_shift, name)
+                        )
                         mandatory_personal_assignment_keys.discard(
                             (previous_date, previous_shift, name)
                         )
                         removed += 1
                         removed_previous_nights += 1
                         logger.warning(
-                            "Removed non-fixed prior resident night to preserve fixed next-night assignment: %s %s from %s; kept %s",
+                            "Removed prior resident night to preserve higher-ranked next-night assignment: %s %s from %s; kept %s %s (protected=%s, request strengths %d -> %d)",
                             previous_date.isoformat(),
                             previous_shift,
                             name,
                             d.isoformat(),
+                            current_shift,
+                            current_is_protected,
+                            previous_request_strength,
+                            current_request_strength,
                         )
                     if removed_previous_nights == len(previous_nights):
-                        # With the preceding non-fixed night gone, this date is
+                        # With the preceding lower-ranked night gone, this date is
                         # no longer a post-duty date. Keep its fixed duty and
                         # any otherwise legal daytime work.
                         continue
@@ -3214,6 +3461,7 @@ def auto_assign(
                     )
         if removed:
             _rebuild_daily_assignments_from_roster()
+            _rebuild_night_state_from_roster()
             _rebuild_live_counters_from_roster()
         return removed
 
@@ -3384,8 +3632,13 @@ def auto_assign(
                 rotation_elig_set = set(rotation_elig)
                 rotation_counts_for_pick = _rotation_current_counts()
 
-                def _rotation_pull_pick_prefix(w: str) -> tuple[int, int, int, int, int, str]:
-                    return _rotation_pick_prefix(w, rotation_elig_set, rotation_counts_for_pick)
+                def _rotation_pull_pick_prefix(w: str) -> RotationReservePickPrefix:
+                    return _rotation_pick_prefix(
+                        w,
+                        rotation_elig_set,
+                        shift_date,
+                        rotation_counts_for_pick,
+                    )
 
                 if not elig:
                     if _try_free_worker_for_hard_row(idx, shift_type, shift_date, current):
@@ -3831,7 +4084,11 @@ def auto_assign(
 
     def _personal_rule_rows(rule: dict[str, object]) -> pd.DataFrame:
         shift = str(rule.get("shift") or "")
-        rows = roster[roster["Shift"] == shift].copy()
+        rows = roster[
+            roster["Shift"].isin(RESIDENT_NIGHT_SHIFTS)
+            if shift == RESIDENT_NIGHT_CAP_RULE_SHIFT
+            else roster["Shift"] == shift
+        ].copy()
         if rows.empty:
             return rows
         weekday = rule.get("weekday")
@@ -3862,18 +4119,23 @@ def auto_assign(
     def _try_place_personal_shift_rule(rule: dict[str, object]) -> bool:
         name = str(rule.get("name") or "")
         shift = str(rule.get("shift") or "")
+        combined_night_rule = shift == RESIDENT_NIGHT_CAP_RULE_SHIFT
         if not name or not shift:
-            return False
-        if not _personal_under_max(name, shift, first_day):
             return False
 
         for idx, row in _personal_rule_rows(rule).iterrows():
+            shift = str(row.Shift)
             shift_date = date.fromisoformat(str(row.Date))
             if not _personal_under_max(name, shift, shift_date):
+                if combined_night_rule:
+                    continue
                 return False
             current = _name_list(roster.at[idx, "Assigned"])
             if name in current:
-                return True
+                # This date already contributes to the row-specific quota.
+                # Keep scanning so a minimum greater than one can be filled on
+                # additional matching weekdays.
+                continue
 
             needed = _to_int(roster.at[idx, "Needed"], 0)
             soft = _to_int(roster.at[idx, "SoftCap"], needed)
@@ -3883,6 +4145,10 @@ def auto_assign(
                 candidate_slots.append(current)
             for victim in current:
                 if (shift_date, shift, victim) in fixed_assignment_keys:
+                    continue
+                if (shift_date, shift, victim) in mandatory_personal_assignment_keys:
+                    continue
+                if shift in RESIDENT_NIGHT_SHIFTS and month_counts[victim] <= resident_night_monthly_minimums.get(victim, 0):
                     continue
                 candidate_slots.append([worker for worker in current if worker != victim])
 
@@ -3904,6 +4170,7 @@ def auto_assign(
                     name in eligible
                     and name not in base_current
                     and _personal_under_max(name, shift, shift_date)
+                    and (shift not in RESIDENT_NIGHT_SHIFTS or _resident_candidate_hard_legal(int(idx), name))
                 ):
                     roster.at[idx, "Assigned"] = _write_name_list(base_current + [name])
                     _rebuild_daily_assignments_from_roster()
@@ -3921,22 +4188,34 @@ def auto_assign(
                 _rebuild_live_counters_from_roster()
         return False
 
-    def _apply_mandatory_personal_rules() -> int:
+    def _apply_mandatory_personal_rules(*, combined_only: bool = False) -> int:
         changed = 0
-        for rule in personal_rules:
-            if rule.get("staffing") != "משמרת" or rule.get("condition") != "חובה":
+        rules = sorted(
+            personal_rules,
+            key=lambda rule: (0 if rule.get("shift") == RESIDENT_NIGHT_CAP_RULE_SHIFT else 1, str(rule.get("name") or "")),
+        ) if combined_only else personal_rules
+        for rule in rules:
+            combined_night_rule = rule.get("shift") == RESIDENT_NIGHT_CAP_RULE_SHIFT
+            if combined_only != combined_night_rule:
+                continue
+            if rule.get("staffing") != "משמרת" or (not combined_night_rule and rule.get("condition") != "חובה"):
                 continue
             name = str(rule.get("name") or "")
             shift = str(rule.get("shift") or "")
             minimum = int(rule.get("min") or 0)
-            while minimum > 0 and personal_assignment_counts[(name, shift)] < minimum:
-                before = personal_assignment_counts[(name, shift)]
+            while minimum > 0 and _personal_rule_current_count(rule) < minimum:
+                before = _personal_rule_current_count(rule)
                 if not _try_place_personal_shift_rule(rule):
-                    _mark_personal_rule_missing(rule)
+                    if not combined_night_rule:
+                        _mark_personal_rule_missing(rule)
                     break
-                if personal_assignment_counts[(name, shift)] <= before:
+                if _personal_rule_current_count(rule) <= before:
                     break
                 changed += 1
+
+            if combined_night_rule:
+                # The obligation protects the count, not these particular dates.
+                continue
 
             # A later fairness pass may improve Saturdays, but it must not undo
             # a mandatory personal placement that was just satisfied.
@@ -3944,6 +4223,25 @@ def auto_assign(
                 shift_date = date.fromisoformat(str(row.Date))
                 if name in _name_list(roster.at[idx, "Assigned"]):
                     mandatory_personal_assignment_keys.add((shift_date, shift, name))
+        return changed
+
+    def _apply_combined_night_minimums() -> int:
+        if not any(resident_night_monthly_minimums.values()):
+            return 0
+        _rebuild_daily_assignments_from_roster()
+        _rebuild_night_state_from_roster()
+        _rebuild_live_counters_from_roster()
+        changed = _run_tracking_preferred_night_losses(
+            lambda: _apply_mandatory_personal_rules(combined_only=True),
+            expected_stage="combined_minimum",
+        )
+        if changed:
+            # A new night still requires ordinary next-morning work to yield.
+            _run_tracking_preferred_night_losses(
+                _resolve_after_duty_conflicts, expected_stage="after-duty-cleanup",
+            )
+            _refill_hard_rows_after_cleanup()
+            _forget_repair_noops()
         return changed
 
     def _apply_companion_personal_rules() -> int:
@@ -3959,7 +4257,7 @@ def auto_assign(
             if target <= 0:
                 continue
             for idx, row in _personal_rule_rows(rule).iterrows():
-                if personal_assignment_counts[(name, shift)] >= target:
+                if _personal_rule_current_count(rule) >= target:
                     break
                 shift_date = date.fromisoformat(str(row.Date))
                 current = _name_list(roster.at[idx, "Assigned"])
@@ -3987,7 +4285,7 @@ def auto_assign(
                     shift, name, shift_date.isoformat(),
                 )
                 changed += 1
-            if rule.get("condition") == "חובה" and personal_assignment_counts[(name, shift)] < minimum:
+            if rule.get("condition") == "חובה" and _personal_rule_current_count(rule) < minimum:
                 _mark_personal_rule_missing(rule)
             if rule.get("condition") == "חובה":
                 for idx, row in _personal_rule_rows(rule).iterrows():
@@ -4037,6 +4335,8 @@ def auto_assign(
         shift_type = str(row.Shift)
         shift_date = date.fromisoformat(str(row.Date))
         if _resident_assignment_is_protected(shift_date, shift_type, old_name):
+            return False
+        if month_counts[old_name] <= resident_night_monthly_minimums.get(old_name, 0):
             return False
         if (
             required_stage in {"sandwich_total", "sandwich_distribution"}
@@ -4431,7 +4731,10 @@ def auto_assign(
                     continue
                 key = (shift_date, shift_type, name)
                 assignment_keys.add(key)
-                if _resident_assignment_is_protected(*key):
+                if (
+                    _resident_assignment_is_protected(*key)
+                    or month_counts[name] <= resident_night_monthly_minimums.get(name, 0)
+                ):
                     protected_keys.add(key)
 
         initially_flexible = _resident_flexible_comparison_pool(
@@ -4699,6 +5002,17 @@ def auto_assign(
                     fulfilled.add(request_key)
         return fulfilled
 
+
+    def _fulfilled_senior_preferred_nights() -> set[tuple[str, date]]:
+        fulfilled: set[tuple[str, date]] = set()
+        for idx, row in roster[roster["Shift"] == KONEN_MION_SHIFT].iterrows():
+            shift_date = date.fromisoformat(str(row["Date"]))
+            for name in _name_list(row["Assigned"]):
+                request_key = (name, shift_date)
+                if request_key in preferred_night_requests:
+                    fulfilled.add(request_key)
+        return fulfilled
+
     def _current_preferred_competitors(
         request_key: tuple[str, date],
     ) -> set[str]:
@@ -4787,6 +5101,15 @@ def auto_assign(
     ) -> int:
         """Run a resident repair and remember which core priority displaced a request."""
 
+        protect_minimums = any(resident_night_monthly_minimums.values()) and expected_stage in {
+            *RESIDENT_PRIORITY_STAGES, "request_fairness", "thursday", "history",
+        }
+        if protect_minimums:
+            _rebuild_live_counters_from_roster()
+            minimum_snapshot = roster["Assigned"].copy()
+            minimum_counts_before = dict(month_counts)
+            audit_maps = (preferred_night_loss_stage, preferred_night_loss_detail, preferred_night_events, preferred_night_seed_blocks)
+            audit_snapshots = [deepcopy(dict(item)) for item in audit_maps]
         before_fulfilled = _fulfilled_resident_preferred_nights()
         before_personal_balance = _resident_personal_balance_snapshot()
         before_metrics = (
@@ -4795,6 +5118,16 @@ def auto_assign(
             else None
         )
         result = fn()
+        if protect_minimums:
+            _rebuild_live_counters_from_roster()
+            if not resident_night_minimums_preserved(minimum_counts_before, month_counts, resident_night_monthly_minimums):
+                _restore_resident_assignments(minimum_snapshot)
+                for target, snapshot in zip(audit_maps, audit_snapshots):
+                    target.clear()
+                    target.update(snapshot)
+                _forget_repair_noops()
+                logger.info("Rolled back %s repair that reduced a required resident-night minimum", expected_stage)
+                return 0
         after_fulfilled = _fulfilled_resident_preferred_nights()
         after_personal_balance = _resident_personal_balance_snapshot()
 
@@ -4874,6 +5207,72 @@ def auto_assign(
                 preferred_night_loss_detail.get(request_key, {}).get("replacement_date"),
                 before_metrics if before_metrics is not None else expected_stage,
                 after_metrics if after_metrics is not None else expected_stage,
+            )
+        return result
+
+
+    def _run_tracking_senior_preferred_night_losses(
+        fn: Callable[[], int],
+        *,
+        stage: str,
+    ) -> int:
+        """Record any senior requested on-call date displaced by a repair."""
+
+        before_fulfilled = _fulfilled_senior_preferred_nights()
+        result = fn()
+        after_fulfilled = _fulfilled_senior_preferred_nights()
+
+        for request_key in after_fulfilled:
+            if request_key in preferred_night_loss_stage:
+                _record_preferred_night_event(
+                    request_key,
+                    "restored",
+                    stage=stage,
+                )
+            preferred_night_loss_stage.pop(request_key, None)
+            preferred_night_loss_detail.pop(request_key, None)
+
+        gained_by_name: dict[str, list[date]] = defaultdict(list)
+        for gained_name, gained_date in after_fulfilled - before_fulfilled:
+            gained_by_name[gained_name].append(gained_date)
+        for dates in gained_by_name.values():
+            dates.sort()
+
+        for request_key in sorted(
+            before_fulfilled - after_fulfilled,
+            key=lambda item: (item[0], item[1]),
+        ):
+            preferred_night_loss_stage[request_key] = stage
+            replacement_dates = gained_by_name.get(request_key[0], [])
+            if replacement_dates:
+                replacement_date = min(
+                    replacement_dates,
+                    key=lambda candidate: (
+                        abs((candidate - request_key[1]).days),
+                        candidate,
+                    ),
+                )
+                replacement_dates.remove(replacement_date)
+                preferred_night_loss_detail.setdefault(request_key, {})[
+                    "replacement_date"
+                ] = replacement_date.isoformat()
+            _record_preferred_night_event(
+                request_key,
+                "displaced",
+                stage=stage,
+                replacement_date=preferred_night_loss_detail.get(
+                    request_key,
+                    {},
+                ).get("replacement_date"),
+            )
+            logger.info(
+                "senior preferred on-call displaced: %s %s stage=%s replacement=%s",
+                request_key[1].isoformat(),
+                request_key[0],
+                stage,
+                preferred_night_loss_detail.get(request_key, {}).get(
+                    "replacement_date"
+                ),
             )
         return result
 
@@ -5368,6 +5767,8 @@ def auto_assign(
         row = roster.loc[idx]
         shift_type = str(row.Shift)
         shift_date = date.fromisoformat(str(row.Date))
+        if month_counts[old_name] <= resident_night_monthly_minimums.get(old_name, 0):
+            return []
         original = _name_list(row.Assigned)
         current = [name for name in original if name != old_name]
 
@@ -6250,7 +6651,7 @@ def auto_assign(
         max_evaluations: int = 180,
     ) -> bool:
         current_objective = _resident_night_objective()
-        evaluations = 0
+        evaluations: Counter = Counter()
         requests = sorted(
             preferred_night_requests.items(),
             key=lambda item: (
@@ -6266,6 +6667,7 @@ def auto_assign(
             return False
 
         for (name, pref_date), _strength in requests:
+            request_key = (name, pref_date)
             if not _preferred_night_shifts_for(name).intersection(RESIDENT_NIGHT_SHIFTS):
                 continue
             if daily_assignments.get(pref_date, {}).get(name, set()).intersection(RESIDENT_NIGHT_SHIFTS):
@@ -6311,13 +6713,20 @@ def auto_assign(
                             continue
                         if not worker_shift_lut.get((displaced, donor_shift), False):
                             continue
-                        evaluations += 1
-                        if evaluations > max_evaluations:
-                            logger.debug(
-                                "preferred resident-night swap search reached evaluation limit (%d)",
-                                max_evaluations,
-                            )
-                            return False
+                        if not _per_request_search_budget_allows(
+                            evaluations,
+                            request_key,
+                            max_evaluations,
+                        ):
+                            if evaluations[request_key] == max_evaluations + 1:
+                                logger.debug(
+                                    "preferred resident-night swap search reached per-request "
+                                    "evaluation limit (%d) for %s %s",
+                                    max_evaluations,
+                                    pref_date.isoformat(),
+                                    name,
+                                )
+                            continue
 
                         original_pref = _name_list(roster.at[pref_idx, "Assigned"])
                         original_donor = _name_list(roster.at[donor_idx, "Assigned"])
@@ -6424,8 +6833,9 @@ def auto_assign(
                     (int(third_idx), third_date, third_shift, third_name)
                 )
 
-        evaluations = 0
+        evaluations: Counter = Counter()
         for (name, pref_date), _strength in requests:
+            request_key = (name, pref_date)
             if _preferred_night_request_is_fulfilled(name, pref_date):
                 continue
             for pref_shift in sorted(
@@ -6502,13 +6912,20 @@ def auto_assign(
                                 or not worker_shift_lut.get((displaced, third_shift), False)
                             ):
                                 continue
-                            evaluations += 1
-                            if evaluations > max_evaluations:
-                                logger.debug(
-                                    "preferred resident-night cycle search reached evaluation limit (%d)",
-                                    max_evaluations,
-                                )
-                                return False
+                            if not _per_request_search_budget_allows(
+                                evaluations,
+                                request_key,
+                                max_evaluations,
+                            ):
+                                if evaluations[request_key] == max_evaluations + 1:
+                                    logger.debug(
+                                        "preferred resident-night cycle search reached per-request "
+                                        "evaluation limit (%d) for %s %s",
+                                        max_evaluations,
+                                        pref_date.isoformat(),
+                                        name,
+                                    )
+                                continue
 
                             snapshot = roster["Assigned"].copy()
                             original_pref = _assigned_names(pref_idx)
@@ -7170,8 +7587,8 @@ def auto_assign(
             return result
 
         _forget_repair_noops()
+        repaired = _apply_combined_night_minimums()
         _refresh_resident_fairness_pool()
-        repaired = 0
         for _ in range(rounds):
             _refresh_resident_fairness_pool()
             before = repaired
@@ -7985,7 +8402,11 @@ def auto_assign(
         row = roster.loc[idx]
         shift_date = date.fromisoformat(str(row.Date))
         shift_type = str(row.Shift)
-        if (shift_date, shift_type, old_name) in fixed_assignment_keys:
+        assignment_key = (shift_date, shift_type, old_name)
+        if (
+            assignment_key in fixed_assignment_keys
+            or assignment_key in mandatory_personal_assignment_keys
+        ):
             return False
 
         original = _name_list(row.Assigned)
@@ -8075,8 +8496,27 @@ def auto_assign(
                     (roster["Shift"] == KONEN_MION_SHIFT)
                     & (roster["Assigned"].astype(str).map(lambda cell: high_name in _name_list(cell)))
                 ].copy()
-                high_rows["_weekday"] = high_rows["Date"].map(lambda x: date.fromisoformat(str(x)).weekday())
-                for idx, _ in high_rows.sort_values(["_weekday", "Date"], ascending=[False, False]).iterrows():
+                ordered_indexes = sorted(
+                    high_rows.index,
+                    key=lambda idx: (
+                        min(
+                            _preferred_night_key(
+                                low_name,
+                                KONEN_MION_SHIFT,
+                                _row_date(idx),
+                            )
+                            for low_name in low_names
+                        ),
+                        _preferred_night_removal_order_cost(
+                            high_name,
+                            KONEN_MION_SHIFT,
+                            _row_date(idx),
+                        ),
+                        -_row_date(idx).weekday(),
+                        -_row_date(idx).toordinal(),
+                    ),
+                )
+                for idx in ordered_indexes:
                     if _try_replace_konen_mion(idx, high_name, low_names):
                         repaired += 1
                         changed = True
@@ -8100,13 +8540,16 @@ def auto_assign(
         return (current_spread, current_square, rolling_spread, rolling_square)
 
     def _try_senior_on_call_weekend_swap() -> bool:
+        month_pool = _senior_on_call_pool()
         pool = {
-            name for name in _senior_on_call_pool()
+            name for name in month_pool
             if konen_month_counts[name] > 0
         }
         if not pool:
             return False
         current_objective = _senior_on_call_weekend_objective(pool)
+        current_month_objective = _senior_on_call_month_objective(month_pool)
+        current_preferred_objective = _preferred_night_miss_objective()
         current_counts = Counter({name: konen_weekend_counts[name] for name in pool})
         rolling_counts = Counter({
             name: previous_senior_weekend_counts[name] + konen_weekend_counts[name]
@@ -8192,11 +8635,26 @@ def auto_assign(
                 _rebuild_night_state_from_roster()
                 _rebuild_live_counters_from_roster()
                 candidate_objective = _senior_on_call_weekend_objective(pool)
-                if candidate_objective < current_objective:
+                candidate_month_objective = _senior_on_call_month_objective(
+                    month_pool
+                )
+                candidate_preferred_objective = _preferred_night_miss_objective()
+                if (
+                    _senior_on_call_change_preserves_priorities(
+                        current_month_objective,
+                        current_preferred_objective,
+                        candidate_month_objective,
+                        candidate_preferred_objective,
+                    )
+                    and candidate_objective < current_objective
+                ):
                     logger.info(
-                        "senior on-call weekend swap: %s %s <-> %s %s objective %s -> %s",
+                        "senior on-call weekend swap: %s %s <-> %s %s "
+                        "month=%s preferred=%s weekend %s -> %s",
                         weekend_date.isoformat(), high_name,
                         weekday_date.isoformat(), low_name,
+                        candidate_month_objective,
+                        candidate_preferred_objective,
                         current_objective, candidate_objective,
                     )
                     return True
@@ -8217,14 +8675,10 @@ def auto_assign(
         return repaired
 
     def _senior_on_call_month_objective(pool: set[str]) -> tuple[int, int, int]:
-        regular_pool = pool - {SHIMON_NAME}
-        spread, square = _count_spread_and_square(konen_month_counts, regular_pool)
-        shimon_gap = (
-            abs(konen_month_counts[SHIMON_NAME] - SHIMON_KONEN_TARGET)
-            if SHIMON_NAME in pool
-            else 0
+        return _senior_on_call_month_objective_from_counts(
+            konen_month_counts,
+            pool,
         )
-        return (spread, square, shimon_gap)
 
     def _weekend_konen_target_names(
         idx: int,
@@ -8276,6 +8730,8 @@ def auto_assign(
                 if (saturday, KONEN_MION_SHIFT, name) in fixed_assignment_keys
             }
             pool = _senior_on_call_pool()
+            current_month_objective = _senior_on_call_month_objective(pool)
+            current_preferred_objective = _preferred_night_miss_objective()
             fixed_candidates = fixed_friday | fixed_saturday
             if fixed_candidates:
                 candidate_names = fixed_candidates
@@ -8355,6 +8811,22 @@ def auto_assign(
                     _rebuild_night_state_from_roster()
                     _rebuild_live_counters_from_roster()
                     active_pool = pool | set(target_friday) | set(target_saturday)
+                    candidate_month_objective = _senior_on_call_month_objective(
+                        active_pool
+                    )
+                    candidate_preferred_objective = _preferred_night_miss_objective()
+                    if not _senior_on_call_change_preserves_priorities(
+                        current_month_objective,
+                        current_preferred_objective,
+                        candidate_month_objective,
+                        candidate_preferred_objective,
+                    ):
+                        roster.at[friday_idx, "Assigned"] = _write_name_list(original_friday)
+                        roster.at[saturday_idx, "Assigned"] = _write_name_list(original_saturday)
+                        _rebuild_daily_assignments_from_roster()
+                        _rebuild_night_state_from_roster()
+                        _rebuild_live_counters_from_roster()
+                        continue
                     removed_preference = sum(
                         _preferred_night_removal_order_cost(name, KONEN_MION_SHIFT, duty_date)
                         for duty_date, old_names, target_names in (
@@ -8366,7 +8838,8 @@ def auto_assign(
                     )
                     score = (
                         _senior_friday_day_objective(),
-                        _senior_on_call_month_objective(active_pool),
+                        candidate_month_objective,
+                        candidate_preferred_objective,
                         _senior_on_call_weekend_objective(active_pool),
                         0 if candidate in (set(original_friday) | set(original_saturday)) else 1,
                         removed_preference,
@@ -8766,6 +9239,22 @@ def auto_assign(
                     "reason_code": "soft_priority",
                     "priority_stage": stage,
                 }
+            elif stage in {
+                "senior_on_call_balance",
+                "senior_on_call_weekend_balance",
+                "senior_on_call_weekend_pair",
+            }:
+                cause = {
+                    "reason_code": "senior_priority",
+                    "priority_stage": stage,
+                }
+            elif stage in {"after-duty-cleanup", "same-day-cleanup"}:
+                cause = {
+                    "reason_code": "hard_rule",
+                    "block": stage,
+                }
+            elif stage == "combined_minimum":
+                cause = {"reason_code": "hard_rule", "block": "combined-resident-minimum", "final_state": True}
             elif request_key in preferred_night_seed_blocks:
                 cause = dict(preferred_night_seed_blocks[request_key])
             elif request_key in preferred_night_seeded_requests:
@@ -8871,8 +9360,17 @@ def auto_assign(
                 return "adjacent-history-night"
 
         today_set = daily_assignments.get(pref_date, {}).get(name, set())
+        if shift_type in RESIDENT_NIGHT_SHIFTS:
+            today_set = _el.effective_same_day_shifts_for_resident_night(today_set)
         if today_set.intersection(RESIDENT_NIGHT_SHIFTS):
             return "same-day-resident-night"
+        if not _resident_night_monthly_cap_allows(
+            name,
+            shift_type,
+            month_counts[name],
+            caps=resident_night_monthly_caps,
+        ):
+            return "resident-monthly-cap"
         if len(today_set) >= 2:
             return "resident-daily-limit"
         if len(today_set) == 1:
@@ -9174,8 +9672,13 @@ def auto_assign(
                 rotation_elig_set = set(rotation_elig)
                 rotation_counts_for_pick = _rotation_current_counts()
 
-                def _rotation_pull_pick_prefix(w: str) -> tuple[int, int, int, int, int, str]:
-                    return _rotation_pick_prefix(w, rotation_elig_set, rotation_counts_for_pick)
+                def _rotation_pull_pick_prefix(w: str) -> RotationReservePickPrefix:
+                    return _rotation_pick_prefix(
+                        w,
+                        rotation_elig_set,
+                        shift_date,
+                        rotation_counts_for_pick,
+                    )
 
                 # DEBUG: show elig list per attempt
                 if _is_debug_clinic(shift_type, shift_date):
@@ -9419,7 +9922,10 @@ def auto_assign(
     if final_resident_fairness_repairs:
         logger.info("Final resident night fairness repair changed %d assignments", final_resident_fairness_repairs)
     report_progress(53, "בודק מנוחה אחרי תורנות")
-    after_duty_removed = _resolve_after_duty_conflicts()
+    after_duty_removed = _run_tracking_preferred_night_losses(
+        _resolve_after_duty_conflicts,
+        expected_stage="after-duty-cleanup",
+    )
     if after_duty_removed:
         logger.info("After-duty cleanup removed %d assignments", after_duty_removed)
     report_progress(54, "משלים שיבוצים חסרים")
@@ -9427,17 +9933,35 @@ def auto_assign(
     if refilled_hard_rows:
         logger.info("Final hard-row refill filled %d assignments", refilled_hard_rows)
     report_progress(55, "מאזן כוננויות וסופי שבוע")
-    repaired_konen = _repair_konen_mion_balance()
+    repaired_konen = _run_tracking_senior_preferred_night_losses(
+        _repair_konen_mion_balance,
+        stage="senior_on_call_balance",
+    )
     if repaired_konen:
         logger.info("Senior on-call balance repair changed %d assignments", repaired_konen)
-    repaired_konen_weekends = _repair_senior_on_call_weekends()
+    repaired_konen_weekends = _run_tracking_senior_preferred_night_losses(
+        _repair_senior_on_call_weekends,
+        stage="senior_on_call_weekend_balance",
+    )
     if repaired_konen_weekends:
         logger.info("Senior on-call weekend balance changed %d assignment pairs", repaired_konen_weekends)
-    repaired_weekend_konen_pairs = _repair_weekend_konen_pairs()
+    repaired_weekend_konen_pairs = _run_tracking_senior_preferred_night_losses(
+        _repair_weekend_konen_pairs,
+        stage="senior_on_call_weekend_pair",
+    )
     if repaired_weekend_konen_pairs:
         logger.info(
             "Senior Friday/Saturday on-call pairing changed %d weekends",
             repaired_weekend_konen_pairs,
+        )
+    repaired_post_pair_konen = _run_tracking_senior_preferred_night_losses(
+        _repair_konen_mion_balance,
+        stage="senior_on_call_balance",
+    )
+    if repaired_post_pair_konen:
+        logger.info(
+            "Post-pair senior on-call balance repair changed %d assignments",
+            repaired_post_pair_konen,
         )
     repaired_post_konen_friday_pairs = _repair_friday_pairings()
     if repaired_post_konen_friday_pairs:
@@ -9494,7 +10018,10 @@ def auto_assign(
 
     report_progress(62, "מנקה התנגשויות")
     for cleanup_round in range(3):
-        removed_conflicts = _resolve_same_day_conflicts()
+        removed_conflicts = _run_tracking_preferred_night_losses(
+            _resolve_same_day_conflicts,
+            expected_stage="same-day-cleanup",
+        )
         if not removed_conflicts:
             break
         logger.info(
@@ -9516,7 +10043,10 @@ def auto_assign(
     report_progress(64, "מתקן EEG ואפילפסיה")
     roster = enforce_epilepsy_eeg_coupling(roster, daily_assignments=daily_assignments)
     for cleanup_round in range(2):
-        removed_conflicts = _resolve_same_day_conflicts()
+        removed_conflicts = _run_tracking_preferred_night_losses(
+            _resolve_same_day_conflicts,
+            expected_stage="same-day-cleanup",
+        )
         if not removed_conflicts:
             break
         logger.info(
@@ -9532,7 +10062,10 @@ def auto_assign(
             refilled,
         )
         roster = enforce_epilepsy_eeg_coupling(roster, daily_assignments=daily_assignments)
-    _resolve_same_day_conflicts()
+    _run_tracking_preferred_night_losses(
+        _resolve_same_day_conflicts,
+        expected_stage="same-day-cleanup",
+    )
     report_progress(66, "משלים אחרי ניקוי")
     final_refilled = _refill_required_rows_after_cleanup()
     if final_refilled:
@@ -9563,7 +10096,10 @@ def auto_assign(
     final_friday_balance = _repair_friday_day_balance(max_steps=8)
     if final_friday_balance:
         logger.info("Post-cleanup Friday day balance repair changed %d assignments", final_friday_balance)
-    final_after_duty_removed = _resolve_after_duty_conflicts()
+    final_after_duty_removed = _run_tracking_preferred_night_losses(
+        _resolve_after_duty_conflicts,
+        expected_stage="after-duty-cleanup",
+    )
     if final_after_duty_removed:
         logger.info("Post-cleanup after-duty cleanup removed %d assignments", final_after_duty_removed)
     final_refilled_after_duty = _refill_required_rows_after_cleanup()
@@ -9571,12 +10107,21 @@ def auto_assign(
         logger.info("Post-cleanup after-duty refill filled %d assignments", final_refilled_after_duty)
 
     report_progress(85, "מאזן כוננויות")
-    final_repaired_konen = timed_repair("senior_on_call_balance", _repair_konen_mion_balance)
+    final_repaired_konen = timed_repair(
+        "senior_on_call_balance",
+        lambda: _run_tracking_senior_preferred_night_losses(
+            _repair_konen_mion_balance,
+            stage="senior_on_call_balance",
+        ),
+    )
     if final_repaired_konen:
         logger.info("Post-cleanup senior on-call balance repair changed %d assignments", final_repaired_konen)
     final_repaired_konen_weekends = timed_repair(
         "senior_on_call_weekends",
-        _repair_senior_on_call_weekends,
+        lambda: _run_tracking_senior_preferred_night_losses(
+            _repair_senior_on_call_weekends,
+            stage="senior_on_call_weekend_balance",
+        ),
     )
     if final_repaired_konen_weekends:
         logger.info(
@@ -9585,12 +10130,27 @@ def auto_assign(
         )
     final_repaired_weekend_konen_pairs = timed_repair(
         "senior_weekend_on_call_pairs",
-        _repair_weekend_konen_pairs,
+        lambda: _run_tracking_senior_preferred_night_losses(
+            _repair_weekend_konen_pairs,
+            stage="senior_on_call_weekend_pair",
+        ),
     )
     if final_repaired_weekend_konen_pairs:
         logger.info(
             "Post-cleanup Friday/Saturday on-call pairing changed %d weekends",
             final_repaired_weekend_konen_pairs,
+        )
+    final_post_pair_konen = timed_repair(
+        "senior_on_call_balance_after_pairing",
+        lambda: _run_tracking_senior_preferred_night_losses(
+            _repair_konen_mion_balance,
+            stage="senior_on_call_balance",
+        ),
+    )
+    if final_post_pair_konen:
+        logger.info(
+            "Final post-pair senior on-call balance repair changed %d assignments",
+            final_post_pair_konen,
         )
     final_konen_friday_pairings = _repair_friday_pairings()
     if final_konen_friday_pairings:
@@ -9753,6 +10313,53 @@ def auto_assign(
             "Final preferred-request distribution changed %d assignments across exact protected-core ties",
             final_request_fairness_repairs,
         )
+    final_fulfilled_requests = _fulfilled_resident_preferred_nights()
+    final_hard_blocks = {
+        "capability",
+        "tomorrow-fixed-clinic",
+        "tomorrow-fixed-night",
+        "tomorrow-clinic",
+        "adjacent-fixed-night",
+        "resident-monthly-cap",
+    }
+    for request_key in preferred_night_seeded_requests - final_fulfilled_requests:
+        request_name, request_date = request_key
+        current_blocks = [
+            _preferred_seed_candidate_block(request_name, request_date, shift)
+            for shift in sorted(
+                _preferred_night_shifts_for(request_name) & RESIDENT_NIGHT_SHIFTS
+            )
+        ]
+        currently_hard_blocked = bool(current_blocks) and all(
+            block in final_hard_blocks
+            or str(block).startswith("availability:")
+            for block in current_blocks
+        )
+        if currently_hard_blocked:
+            preferred_night_seed_blocks[request_key] = dict(
+                _preferred_seed_block_cause([
+                    str(block) for block in current_blocks if block
+                ])
+            )
+            preferred_night_loss_stage.pop(request_key, None)
+            continue
+        if preferred_night_loss_stage.get(request_key) in {
+            None,
+            "after-duty-cleanup",
+            "same-day-cleanup",
+            "unprotected",
+        }:
+            preferred_night_loss_stage[request_key] = "protected_core"
+            preferred_night_loss_detail.setdefault(request_key, {}).update({
+                "balance_scope": "others",
+                "alternative_search": "per-request-direct-swap-cycle",
+            })
+            _record_preferred_night_event(
+                request_key,
+                "final_reconsideration_unresolved",
+                stage="protected_core",
+                alternative_search="per-request-direct-swap-cycle",
+            )
     for request_key in _stale_preferred_request_competitions():
         if _preferred_request_all_compatible_slots_fixed(request_key):
             continue
@@ -9768,11 +10375,32 @@ def auto_assign(
             alternative_search="bounded-direct-swap-cycle",
         )
     report_progress(97, "מסיים בדיקות איזון")
-    final_weekend_konen_pairs = _repair_weekend_konen_pairs()
+    absolute_final_konen_balance = _run_tracking_senior_preferred_night_losses(
+        _repair_konen_mion_balance,
+        stage="senior_on_call_balance",
+    )
+    if absolute_final_konen_balance:
+        logger.info(
+            "Absolute-final senior on-call balance changed %d assignments",
+            absolute_final_konen_balance,
+        )
+    final_weekend_konen_pairs = _run_tracking_senior_preferred_night_losses(
+        _repair_weekend_konen_pairs,
+        stage="senior_on_call_weekend_pair",
+    )
     if final_weekend_konen_pairs:
         logger.info(
             "Final Friday/Saturday on-call pairing changed %d weekends",
             final_weekend_konen_pairs,
+        )
+    absolute_final_post_pair_konen = _run_tracking_senior_preferred_night_losses(
+        _repair_konen_mion_balance,
+        stage="senior_on_call_balance",
+    )
+    if absolute_final_post_pair_konen:
+        logger.info(
+            "Absolute-final post-pair senior on-call balance changed %d assignments",
+            absolute_final_post_pair_konen,
         )
     final_attending_konen_pairs = _repair_friday_pairings()
     if final_attending_konen_pairs:
@@ -9786,12 +10414,26 @@ def auto_assign(
             "Absolute-final senior Friday balance changed %d assignments",
             final_senior_friday_balance,
         )
+    absolute_final_konen_pool = _senior_on_call_pool()
+    if not _senior_on_call_balance_satisfied(
+        konen_month_counts,
+        absolute_final_konen_pool,
+    ):
+        logger.warning(
+            "Absolute-final senior on-call balance unresolved: objective=%s counts=%s",
+            _senior_on_call_month_objective(absolute_final_konen_pool),
+            {
+                name: konen_month_counts[name]
+                for name in sorted(absolute_final_konen_pool)
+            },
+        )
     absolute_final_rotation_restores = _restore_full_month_rotation_reserves()
     if absolute_final_rotation_restores:
         logger.info(
             "Absolute-final rotation reserve restoration changed %d daytime assignments",
             absolute_final_rotation_restores,
         )
+    _apply_combined_night_minimums()
     _rebuild_live_counters_from_roster()
     for name, target in friday_morning_targets.items():
         count = senior_friday_day_counts[name]
@@ -9811,6 +10453,29 @@ def auto_assign(
         "חלופי manual markers complete: %d/%d earned days marked",
         manual_alternates, len(alternate_credits),
     )
+    assert_resident_night_caps(
+        (
+            (str(row.Date), str(row.Shift), name)
+            for row in roster.itertuples()
+            for name in _name_list(row.Assigned)
+        ),
+        month,
+        resident_night_monthly_caps,
+    )
+    roster.attrs["resident_night_monthly_caps"] = dict(resident_night_monthly_caps)
+    roster.attrs["resident_night_monthly_minimums"] = dict(resident_night_monthly_minimums)
+    _rebuild_live_counters_from_roster()
+    minimum_shortfalls = resident_night_minimum_shortfalls(month_counts, resident_night_monthly_minimums)
+    for shortfall in minimum_shortfalls:
+        name = str(shortfall["name"])
+        if not any(worker_shift_lut.get((name, shift), False) for shift in RESIDENT_NIGHT_SHIFTS):
+            shortfall["reason"] = "אין כשירות לתורנויות מתמחים לפי עובדים"
+        elif name not in active_resident_night_names:
+            shortfall["reason"] = "העובד אינו במאגר המתמחים הזמינים לחודש לפי הכשירות והזמינות שהוגשו"
+        else:
+            shortfall["reason"] = "לא נמצאה חלופה חוקית בחיפוש המוגבל ללא פגיעה בשיבוצים מוגנים או במינימום של עובד אחר"
+        logger.warning("Resident-night minimum not met: %s", shortfall)
+    roster.attrs["resident_night_minimum_shortfalls"] = minimum_shortfalls
     roster.attrs["preferred_night_audit"] = _log_unmet_preferred_night_requests()
     roster.attrs["fixed_assignment_keys"] = [
         {"date": d.isoformat(), "shift": shift, "name": name}

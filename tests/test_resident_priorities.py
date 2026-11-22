@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from collections import Counter
 from datetime import date
 
 import pandas as pd
@@ -9,7 +10,11 @@ from core.assign2 import (
     ResidentNightMetrics,
     ResidentNightObjective,
     _adjacent_fixed_night_resolution,
+    _adjacent_resident_night_resolution,
     _first_improved_resident_stage,
+    _per_request_search_budget_allows,
+    _parse_personal_rules,
+    _personal_rule_assignment_count,
     _preferred_request_competition_key,
     _preferred_request_removal_penalty,
     _preferred_request_removal_order_cost,
@@ -18,15 +23,20 @@ from core.assign2 import (
     _resident_adjacent_night_penalty_base,
     _resident_flexible_comparison_pool,
     _resident_history_tiebreak_improves,
+    _resident_night_monthly_cap_allows,
     _resident_balance_scope,
     _resident_core_equal_through_stage,
     _resident_core_preserved_for_request_recovery,
     _resident_saturday_swap_gain,
     _resident_stage_improves,
     _resident_total_fairness_objective,
+    _senior_on_call_balance_satisfied,
+    _senior_on_call_change_preserves_priorities,
+    _senior_on_call_month_objective_from_counts,
     _weekend_konen_target_names_for_row,
 )
 from core.availability_simple_parser import submitted_names_from_simple
+from core.elig_utils import effective_same_day_shifts_for_resident_night
 
 
 def metrics(**overrides: object) -> ResidentNightMetrics:
@@ -44,6 +54,106 @@ def metrics(**overrides: object) -> ResidentNightMetrics:
 
 
 class ResidentPriorityTests(unittest.TestCase):
+    def test_personal_rules_accept_canonical_and_legacy_name_headers(self) -> None:
+        canonical = pd.DataFrame([
+            {
+                "שם": "פריאנטה",
+                "שיבוץ": "מחקר",
+                "איוש": "משמרת",
+                "מכסה מקסימלית בחודש": 4,
+                "מכסה מינימלית בחודש": 3,
+                "תנאי": "חובה",
+                "יום": "שני",
+            }
+        ])
+        legacy = canonical.rename(columns={"שם": "What"})
+
+        self.assertEqual(_parse_personal_rules(canonical), _parse_personal_rules(legacy))
+        self.assertEqual(_parse_personal_rules(canonical)[0]["name"], "פריאנטה")
+
+    def test_personal_rule_rows_have_independent_weekday_counts(self) -> None:
+        monday_rule = {
+            "name": "פריאנטה",
+            "shift": "מחקר",
+            "weekday": 0,
+        }
+        wednesday_rule = {
+            "name": "פריאנטה",
+            "shift": "מחקר",
+            "weekday": 2,
+        }
+        assignments = {
+            date(2026, 10, 5): {"פריאנטה": {"מחקר"}},
+            date(2026, 10, 12): {"פריאנטה": {"מחקר"}},
+            date(2026, 10, 7): {"פריאנטה": {"מחקר"}},
+        }
+
+        self.assertEqual(
+            _personal_rule_assignment_count(monday_rule, assignments),
+            2,
+        )
+        self.assertEqual(
+            _personal_rule_assignment_count(wednesday_rule, assignments),
+            1,
+        )
+
+    def test_personal_rules_reject_an_unknown_name_header(self) -> None:
+        frame = pd.DataFrame([{"Person": "פריאנטה", "שיבוץ": "מחקר"}])
+
+        with self.assertRaisesRegex(ValueError, "שם"):
+            _parse_personal_rules(frame)
+
+    def test_personal_rule_uses_canonical_konen_mion_shift_name(self) -> None:
+        frame = pd.DataFrame([
+            {
+                "שם": "שמעון",
+                "שיבוץ": "כונן מיון",
+                "מכסה מקסימלית בחודש": 2,
+            }
+        ])
+
+        self.assertEqual(_parse_personal_rules(frame)[0]["shift"], "כונן מיון")
+
+    def test_preferred_request_search_budget_is_independent_per_request(self) -> None:
+        evaluations: Counter = Counter()
+        first = ("Resident A", date(2026, 10, 17))
+        second = ("Resident B", date(2026, 10, 22))
+
+        self.assertTrue(_per_request_search_budget_allows(evaluations, first, 1))
+        self.assertFalse(_per_request_search_budget_allows(evaluations, first, 1))
+        self.assertTrue(_per_request_search_budget_allows(evaluations, second, 1))
+
+    def test_real_day_work_supersedes_rotation_for_resident_night_limit(self) -> None:
+        self.assertEqual(
+            effective_same_day_shifts_for_resident_night(
+                {"רוטציה", "מרפאת כאבי ראש"}
+            ),
+            {"מרפאת כאבי ראש"},
+        )
+        self.assertEqual(
+            effective_same_day_shifts_for_resident_night({"רוטציה"}),
+            {"רוטציה"},
+        )
+
+    def test_hadija_resident_nights_are_capped_at_five_combined(self) -> None:
+        self.assertTrue(
+            _resident_night_monthly_cap_allows("חדיג'ה", "ת.מיון", 4)
+        )
+        self.assertFalse(
+            _resident_night_monthly_cap_allows("חדיג'ה", "ת.מיון", 5)
+        )
+        self.assertFalse(
+            _resident_night_monthly_cap_allows("חדיג'ה", "ת.מיון 2", 5)
+        )
+
+    def test_resident_night_cap_does_not_affect_other_workers_or_day_shifts(self) -> None:
+        self.assertTrue(
+            _resident_night_monthly_cap_allows("Resident A", "ת.מיון", 99)
+        )
+        self.assertTrue(
+            _resident_night_monthly_cap_allows("חדיג'ה", "מרפאת כאבי ראש", 5)
+        )
+
     def test_later_fixed_resident_night_beats_nonfixed_previous_night(self) -> None:
         self.assertEqual(
             _adjacent_fixed_night_resolution(
@@ -66,6 +176,72 @@ class ResidentPriorityTests(unittest.TestCase):
                 previous_is_fixed=True,
                 current_is_fixed=True,
                 exception_allowed=True,
+            ),
+            "keep_both",
+        )
+
+    def test_adjacent_cleanup_preserves_stronger_requested_night(self) -> None:
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=False,
+                current_is_protected=False,
+                exception_allowed=False,
+                previous_request_strength=0,
+                current_request_strength=1,
+            ),
+            "remove_previous",
+        )
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=False,
+                current_is_protected=False,
+                exception_allowed=False,
+                previous_request_strength=0,
+                current_request_strength=2,
+            ),
+            "remove_previous",
+        )
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=False,
+                current_is_protected=False,
+                exception_allowed=False,
+                previous_request_strength=2,
+                current_request_strength=1,
+            ),
+            "remove_current",
+        )
+
+    def test_adjacent_cleanup_hard_protection_beats_requested_date(self) -> None:
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=True,
+                current_is_protected=False,
+                exception_allowed=False,
+                previous_request_strength=0,
+                current_request_strength=2,
+            ),
+            "remove_current",
+        )
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=False,
+                current_is_protected=True,
+                exception_allowed=False,
+                previous_request_strength=2,
+                current_request_strength=0,
+            ),
+            "remove_previous",
+        )
+
+    def test_adjacent_cleanup_keeps_explicit_exception(self) -> None:
+        self.assertEqual(
+            _adjacent_resident_night_resolution(
+                previous_is_protected=False,
+                current_is_protected=False,
+                exception_allowed=True,
+                previous_request_strength=0,
+                current_request_strength=2,
             ),
             "keep_both",
         )
@@ -396,6 +572,59 @@ class ResidentPriorityTests(unittest.TestCase):
                 soft_cap=2,
             ),
             ["כהן", "פרץ"],
+        )
+
+    def test_senior_month_objective_protects_shimon_target_before_spread(self) -> None:
+        pool = {
+            "שמעון", "גנדלמן", "הרש", "קימיאגר",
+            "קינן", "ברטל", "כהן", "פרץ",
+        }
+        unbalanced = {
+            "שמעון": 1,
+            "גנדלמן": 5,
+            "הרש": 5,
+            "קימיאגר": 5,
+            "קינן": 4,
+            "ברטל": 4,
+            "כהן": 3,
+            "פרץ": 4,
+        }
+        balanced = dict(unbalanced, שמעון=2, קימיאגר=4, כהן=4)
+
+        self.assertLess(
+            _senior_on_call_month_objective_from_counts(balanced, pool),
+            _senior_on_call_month_objective_from_counts(unbalanced, pool),
+        )
+        self.assertFalse(_senior_on_call_balance_satisfied(unbalanced, pool))
+        self.assertTrue(_senior_on_call_balance_satisfied(balanced, pool))
+
+    def test_weekend_change_may_not_worsen_month_or_requested_dates(self) -> None:
+        current_month = (0, 1, 121)
+        current_preferred = (0, 0, 0, 0, 0, 0, 0)
+
+        self.assertTrue(
+            _senior_on_call_change_preserves_priorities(
+                current_month,
+                current_preferred,
+                current_month,
+                current_preferred,
+            )
+        )
+        self.assertFalse(
+            _senior_on_call_change_preserves_priorities(
+                current_month,
+                current_preferred,
+                (1, 1, 121),
+                current_preferred,
+            )
+        )
+        self.assertFalse(
+            _senior_on_call_change_preserves_priorities(
+                current_month,
+                current_preferred,
+                current_month,
+                (0, 0, 1, 2, 0, 0, 0),
+            )
         )
 
 

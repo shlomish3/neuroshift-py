@@ -86,6 +86,37 @@ class MonthSummaryTests(unittest.TestCase):
 
 
 class ResidentNightExportTests(unittest.TestCase):
+    def test_no_eve_rest_does_not_label_or_color_previous_day_as_eve(self) -> None:
+        roster = pd.DataFrame(
+            [
+                {"Date": "2026-10-26", "Shift": "ת.מיון", "Assigned": "Resident A"},
+                {"Date": "2026-10-27", "Shift": "ת.מיון", "Assigned": "Resident B"},
+            ]
+        )
+        election_day = date(2026, 10, 27)
+
+        ws = Workbook().active
+        with (
+            patch("core.export.excel.eligibility_reason", return_value=None),
+            patch("core.export.excel.fixed_clinic_lut", return_value={}),
+        ):
+            _build_sheet_toranut(
+                ws,
+                2026,
+                10,
+                roster,
+                holidays={election_day},
+                holidays_named={election_day: "יום הבחירות"},
+                holiday_no_eve_dates={election_day},
+            )
+
+        monday_row = 4 + 25
+        election_row = 4 + 26
+        self.assertEqual(ws.cell(monday_row, 3).value, "ב")
+        self.assertIsNone(ws.cell(monday_row, 3).fill.fill_type)
+        self.assertEqual(ws.cell(election_row, 3).value, "ג (יום הבחירות)")
+        self.assertEqual(ws.cell(election_row, 3).fill.fgColor.rgb, "00CDEBF7")
+
     def test_nights_off_uses_all_scheduler_availability_blocks(self) -> None:
         d_iso = "2026-08-20"
         lookup = {
@@ -135,6 +166,7 @@ class ResidentNightExportTests(unittest.TestCase):
             ("2026-08-20", "שמואל"): {"ת.מיון"},
             ("2026-08-20", "הסר"): {"מחלקה", "מחקר"},
             ("2026-08-20", "דקל"): {"אחרי תורנות"},
+            ("2026-08-20", "RotationClinic"): {"רוטציה", "מרפאת כאבי ראש"},
             ("2026-08-21", "ברג"): {"מיון"},
             ("2026-08-21", "ארדשירוב"): {"רוטציה"},
             ("2026-08-21", "ClinicResident"): {"EMG"},
@@ -176,6 +208,12 @@ class ResidentNightExportTests(unittest.TestCase):
                 "illegal-same-day-pair",
             )
             self.assertEqual(
+                _resident_night_candidate_reason(
+                    "RotationClinic", d, "ת.מיון 2", assignments
+                ),
+                None,
+            )
+            self.assertEqual(
                 _resident_night_candidate_reason("ברג", d, "ת.מיון 2", assignments),
                 None,
             )
@@ -205,7 +243,7 @@ class ResidentNightExportTests(unittest.TestCase):
         def reason(name: str, date_iso: str, _shift: str) -> str | None:
             if name == "שיר":
                 return "capability"
-            if name == "גלינסקיה" and date_iso == "2026-08-20":
+            if name == "דלל" and date_iso == "2026-08-20":
                 return "availability:universal-block"
             return None
 
@@ -218,12 +256,12 @@ class ResidentNightExportTests(unittest.TestCase):
 
         available = ws["H23"].value
         self.assertIsInstance(available, ArrayFormula)
-        self.assertIn("$I$13:$I$24", available.text)
+        self.assertIn("$I$14:$I$25", available.text)
         for reference in ("D23", "E23", "D22", "E22", "D24", "E24", "R23"):
             self.assertIn(reference, available.text)
 
         hard_blocked = {name.strip() for name in str(ws["R23"].value).split(",")}
-        self.assertIn("גלינסקיה", hard_blocked)
+        self.assertIn("דלל", hard_blocked)
         self.assertIn("שיר", hard_blocked)
         self.assertNotIn("ברג", hard_blocked)
         self.assertEqual(str(ws.print_area), "'Sheet'!$A$1:$F$34")
@@ -238,7 +276,7 @@ class ResidentNightExportTests(unittest.TestCase):
         )
 
         def reason(name: str, date_iso: str, shift: str) -> str | None:
-            if name == "גלינסקיה" and date_iso == "2026-08-20":
+            if name == "דלל" and date_iso == "2026-08-20":
                 return "availability:universal-block"
             if name in {"לקן", "שמואל"}:
                 return None
@@ -267,7 +305,7 @@ class ResidentNightExportTests(unittest.TestCase):
         self.assertEqual(missing_row[3], "חסר")
         self.assertEqual(missing_row[4], "")
         self.assertIn("אין מתמחה כשיר וזמין לפי כללי התורנויות", missing_row[5])
-        self.assertIn("גלינסקיה", missing_row[5])
+        self.assertIn("דלל", missing_row[5])
         self.assertIn("לא זמין", missing_row[5])
         self.assertIn("שיר", missing_row[5])
         self.assertIn("לא מוסמך למשמרת", missing_row[5])
@@ -288,13 +326,13 @@ class ResidentNightExportTests(unittest.TestCase):
         )
         preferred = {
             ("ברג", date(2026, 8, 20)): 2,
-            ("גלינסקיה", date(2026, 8, 21)): 1,
+            ("דלל", date(2026, 8, 21)): 1,
             ("לקן", date(2026, 8, 22)): 1,
             ("ארדשירוב", date(2026, 8, 23)): 1,
         }
         capability = {
             (name, shift): True
-            for name in {"ברג", "גלינסקיה", "לקן", "ארדשירוב"}
+            for name in {"ברג", "דלל", "לקן", "ארדשירוב"}
             for shift in {"ת.מיון", "ת.מיון 2"}
         }
         roster.attrs["preferred_night_audit"] = {
@@ -303,14 +341,14 @@ class ResidentNightExportTests(unittest.TestCase):
                 "priority_stage": "total",
                 "balance_scope": "others",
             },
-            "גלינסקיה|2026-08-21": {
+            "דלל|2026-08-21": {
                 "reason_code": "unavailable",
                 "block": "availability:universal-block",
             },
         }
 
         def reason(name: str, _date_iso: str, _shift: str) -> str | None:
-            if name == "גלינסקיה":
+            if name == "דלל":
                 return "availability:universal-block"
             return None
 
@@ -328,12 +366,48 @@ class ResidentNightExportTests(unittest.TestCase):
             )
 
         by_name = {row["name"]: row for row in rows}
-        self.assertEqual(set(by_name), {"ברג", "גלינסקיה", "ארדשירוב"})
+        self.assertEqual(set(by_name), {"ברג", "דלל", "ארדשירוב"})
         self.assertEqual(by_name["ברג"]["reason_code"], "higher_priority")
         self.assertIn("איזון סך התורנויות", by_name["ברג"]["reason"])
         self.assertIn("איזון הקבוצה/מתמחים אחרים", by_name["ברג"]["reason"])
-        self.assertEqual(by_name["גלינסקיה"]["reason_code"], "unavailable")
+        self.assertEqual(by_name["דלל"]["reason_code"], "unavailable")
         self.assertEqual(by_name["ארדשירוב"]["reason_code"], "hard_rule")
+
+    def test_unmet_senior_on_call_request_is_included(self) -> None:
+        roster = pd.DataFrame([
+            {
+                "Date": "2026-10-21",
+                "Shift": "כונן מיון",
+                "Assigned": "קימיאגר",
+            }
+        ])
+        roster.attrs["preferred_night_audit"] = {
+            "שמעון|2026-10-21": {
+                "reason_code": "senior_priority",
+                "priority_stage": "senior_on_call_balance",
+            }
+        }
+        preferred = {("שמעון", date(2026, 10, 21)): 1}
+        capability = {("שמעון", "כונן מיון"): True}
+
+        with (
+            patch("core.export.excel.preferred_night_dates_from_simple", return_value=preferred),
+            patch("core.export.excel.can_do", return_value=capability),
+            patch("core.export.excel.eligibility_reason", return_value=None),
+            patch("core.export.excel.fixed_clinic_lut", return_value={}),
+        ):
+            rows = _unmet_preferred_request_rows(
+                roster,
+                2026,
+                10,
+                pd.DataFrame([{"dummy": 1}]),
+            )
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "שמעון")
+        self.assertEqual(rows[0]["shifts"], ("כונן מיון",))
+        self.assertEqual(rows[0]["reason_code"], "senior_priority")
+        self.assertIn("איזון כוננויות חודשי", rows[0]["reason"])
 
     def test_causal_seed_reason_is_not_masked_by_final_adjacent_night(self) -> None:
         roster = pd.DataFrame(

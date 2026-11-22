@@ -36,6 +36,15 @@ DAY_SHIFTS: Set[str] = CLINIC_SHIFTS | {
     "ייעוצים מובילים", "מחקר", "רוטציה", "EEG ילדים",
 }
 
+
+def effective_same_day_shifts_for_resident_night(shifts: Set[str]) -> Set[str]:
+    """Ignore rotation once real same-day work has superseded its placeholder."""
+
+    effective = set(shifts)
+    if "רוטציה" in effective and effective.intersection(DAY_SHIFTS - {"רוטציה"}):
+        effective.discard("רוטציה")
+    return effective
+
 ISO2HEB = ["ב", "ג", "ד", "ה", "ו", "ש", "א"]  # 1-Mon → ב …
 
 REQ_NAME:  Final = "שם"

@@ -13,7 +13,7 @@ from core.elig_utils import (
     BLOCKS_ALL, BLOCKS_DUTY, DUTY_SHIFTS,
     CLINIC_SHIFTS, DAY_SHIFTS,
     can_do, workers_df, fixed_clinic_lut, unavail_lookup,
-    weekday_letter, is_senior
+    weekday_letter, is_senior, effective_same_day_shifts_for_resident_night,
 )
 from core.scheduling_exceptions import (
     ResidentConsecutiveNightException,
@@ -142,6 +142,8 @@ def get_eligible_workers(
             note(n, "night-cooldown (<2 days)");  continue
 
         today_set = daily_assignments.get(shift_date, {}).get(n, set())
+        if shift_type in {"ת.מיון", "ת.מיון 2"}:
+            today_set = effective_same_day_shifts_for_resident_night(today_set)
         senior    = is_senior(n, lut)
 
         if n == "שמעון" and shift_type == "ייעוצים מובילים" and shift_date.weekday() != 4:

@@ -83,6 +83,33 @@ class PreviousNightBlockingTests(unittest.TestCase):
             )
         self.assertEqual(eligible, [worker])
 
+    def test_superseded_rotation_does_not_turn_clinic_plus_night_into_three_shifts(self) -> None:
+        worker = "Resident A"
+        shift_date = date(2026, 10, 25)
+        capabilities = {(worker, "ת.מיון"): True}
+        daily_assignments = {
+            shift_date: {
+                worker: {"רוטציה", "מרפאת כאבי ראש"},
+            },
+        }
+
+        with (
+            patch("core.eligibility2.workers_df", return_value=pd.DataFrame([{"שם": worker}])),
+            patch("core.eligibility2.can_do", return_value=capabilities),
+            patch("core.eligibility2.eligibility_reason", return_value=None),
+            patch("core.eligibility2.is_senior", return_value=False),
+        ):
+            eligible = get_eligible_workers(
+                shift_type="ת.מיון",
+                shift_date=shift_date,
+                blocked_next_day={},
+                extra_day_off=set(),
+                daily_assignments=daily_assignments,
+                last_night={},
+            )
+
+        self.assertEqual(eligible, [worker])
+
     def test_yom_kippur_exception_allows_only_the_second_resident_night(self) -> None:
         worker = "Resident A"
         first = date(2026, 9, 20)

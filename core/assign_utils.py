@@ -26,7 +26,12 @@ from core.constants import(
     DUAL_OK,
     )
 from core.eligibility2 import unavail_lookup, BLOCKS_ALL
-from core.holiday_utils import effective_weekday_letter, holiday_eve_names_from_tables, holiday_names_from_tables
+from core.holiday_utils import (
+    effective_weekday_letter,
+    holiday_eve_names_from_tables,
+    holiday_names_from_tables,
+    holiday_no_eve_dates_from_tables,
+)
 import logging
 from pathlib import Path
 from itertools import chain
@@ -214,6 +219,7 @@ def fixed_lookup(month: str, tables: dict) -> Dict[Tuple[date, str], List[str]]:
 
     holiday_names = holiday_names_from_tables(tables)
     holiday_eve_names = holiday_eve_names_from_tables(tables)
+    holiday_no_eve_dates = holiday_no_eve_dates_from_tables(tables)
 
     # ── expand spans → dict ───────────────────────────────────
     out: Dict[Tuple[date, str], List[str]] = {}
@@ -226,7 +232,12 @@ def fixed_lookup(month: str, tables: dict) -> Dict[Tuple[date, str], List[str]]:
         d = span_start
         while d <= span_end:
             is_night_shift = row[COL_SHIFT] in NIGHT_DUTY_SHIFTS
-            effective_wd = effective_weekday_letter(d, holiday_names, holiday_eve_names)
+            effective_wd = effective_weekday_letter(
+                d,
+                holiday_names,
+                holiday_eve_names,
+                holiday_no_eve_dates,
+            )
 
             # Night duties can be fixed on every date.
             # Other fixed shifts stay limited to normal Sun-Thu workdays.

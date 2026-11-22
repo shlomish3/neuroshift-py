@@ -123,5 +123,6 @@ EMAIL_TO_NAME = {
     "miniovitcha@shamir.gov.il":   "מיניוביץ'",
     "ahmad3x@hotmail.com":         "חדיג'ה",
     "albasantclinic@gmail.com":    "חדיג'ה",
-    "hodayashir@gmail.com":        "שיר",
+    "hodayashir.hs@gmail.com":     "שיר",
+    "alondalal@gmail.com":         "דלל",
 }

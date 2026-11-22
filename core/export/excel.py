@@ -7,6 +7,7 @@ Excel export helpers for a *filled* roster DataFrame.
 from __future__ import annotations
 
 from collections import Counter
+from copy import copy
 from datetime import datetime, timedelta, date
 from pathlib import Path
 from typing import List, Dict, Sequence, Iterable, Mapping, Set
@@ -24,6 +25,7 @@ from core.elig_utils import (
     CLINIC_SHIFTS,
     DAY_SHIFTS,
     can_do,
+    effective_same_day_shifts_for_resident_night,
     fixed_clinic_lut,
     unavail_lookup,
     weekday_letter,
@@ -36,10 +38,13 @@ from core.holiday_utils import (
     holiday_display_names_from_tables,
     holiday_eve_names_from_tables,
     holiday_names_from_tables,
+    holiday_no_eve_dates_from_tables,
+    is_holiday_eve_date,
 )
 from core.scheduling_exceptions import (
     deserialize_resident_consecutive_night_exceptions,
 )
+from core.resident_limits import resident_night_cap_reason
 import pandas as pd
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -94,11 +99,11 @@ _DUP_RED_FILL = PatternFill("solid", fgColor="FFC7CE")
 _DUP_RED_FONT = Font(color="9C0006")
 
 TORANUT_SENIORS: List[str] = [
-    "ברטל", "גנדלמן", "כהן", "פרץ", "קימיאגר", "קינן", "הרש", "שמעון",
+    "ברטל", "גנדלמן", "כהן", "פרץ", "קימיאגר", "קינן", "הרש", "שמעון", "גלינסקיה",
 ]
 TORANUT_RESIDENTS: List[str] = [
-    "ברג", "גלינסקיה", "דקל", "הסר", "לקן", "עסלי", "פריאנטה",
-    "שמואל", "חדיג'ה", "ארדשירוב", "סעוב", "שיר",
+    "ברג", "דקל", "הסר", "לקן", "עסלי", "פריאנטה",
+    "שמואל", "חדיג'ה", "ארדשירוב", "סעוב", "שיר", "דלל",
 ]
 _RESIDENT_NIGHT_SHIFTS = ("ת.מיון", "ת.מיון 2")
 _TORANUT_NIGHT_SHIFTS = (*_RESIDENT_NIGHT_SHIFTS, "כונן מיון")
@@ -211,12 +216,20 @@ def _resident_night_candidate_reason(
     *,
     evaluating_current_assignment: bool = False,
     ignore_resident_night_assignments: bool = False,
+    monthly_caps: Mapping[str, int] | None = None,
 ) -> str | None:
     """Return the first rule that prevents a resident-night assignment."""
     d_iso = shift_date.isoformat()
     reason = eligibility_reason(name, d_iso, shift)
     if reason:
         return reason
+
+    cap_reason = resident_night_cap_reason(
+        name, shift_date, shift, assignments_by_date_name, monthly_caps or {},
+        evaluating_current_assignment=evaluating_current_assignment,
+    )
+    if cap_reason:
+        return cap_reason
 
     if not ignore_resident_night_assignments:
         for adjacent in (shift_date - timedelta(days=1), shift_date + timedelta(days=1)):
@@ -235,6 +248,7 @@ def _resident_night_candidate_reason(
         today.difference_update(_RESIDENT_NIGHT_SHIFTS)
     elif evaluating_current_assignment:
         today.discard(shift)
+    today = effective_same_day_shifts_for_resident_night(today)
     if today.intersection(_RESIDENT_NIGHT_SHIFTS):
         return "same-day-resident-night"
     if len(today) >= 2:
@@ -256,6 +270,7 @@ _RESIDENT_BLOCK_REASON_HE = {
     "tomorrow-fixed-night": "תורנות קבועה בלילה הבא",
     "tomorrow-clinic": "מרפאה למחרת",
     "same-day-resident-night": "כבר משובץ לתורנות באותו יום",
+    "resident-monthly-cap": "מכסת תורנויות חודשית למתמחה",
     "resident-daily-limit": "מגבלת שתי משמרות ביום",
     "illegal-same-day-pair": "צירוף משמרות אסור באותו יום",
 }
@@ -273,6 +288,9 @@ _PREFERRED_AUDIT_BLOCK_HE = {
     "live-state": "אילוץ חי בשלב הזריעה מנע את השיבוץ",
     "no-seed-candidate": "לא נמצא מועמד חוקי בשלב הזריעה",
     "seeded-then-untracked-removal": "הבקשה נזרעה אך הוסרה מחוץ לשלבי האיזון המתועדים",
+    "after-duty-cleanup": "ניקוי קשיח של מנוחה אחרי תורנות",
+    "same-day-cleanup": "ניקוי קשיח של התנגשות באותו יום",
+    "combined-resident-minimum": "מימוש מכסת תורנויות מינימלית מחייבת למתמחה אחר",
     "no-causal-record": "לא נשמר רישום סיבתי להרצה זו",
     "stale-request-competition": "המתחרה המקורי הוסר והבקשה לא קיבלה סיבה סופית תקפה",
 }
@@ -292,6 +310,12 @@ _RESIDENT_SOFT_PRIORITY_LABELS_HE = {
     "request_fairness": "חלוקה הוגנת של שיעור הבקשות המועדפות שאושרו",
     "thursday": "איזון תורנויות חמישי",
     "history": "פיצוי לפי היסטוריה/עומס החודש הקודם בשוויון מלא של ליבת האיזון",
+}
+
+_SENIOR_PRIORITY_LABELS_HE = {
+    "senior_on_call_balance": "איזון כוננויות חודשי",
+    "senior_on_call_weekend_balance": "איזון כוננויות סוף שבוע",
+    "senior_on_call_weekend_pair": "התאמת כונן מיון בין שישי לשבת",
 }
 
 
@@ -317,6 +341,7 @@ def _holiday_label(
     holiday_names: Dict[date, str],
     holiday_eve_names: Dict[date, str] | None = None,
     holiday_display_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> str:
     holiday_eve_names = holiday_eve_names or {}
     display_names = holiday_display_names or holiday_names
@@ -325,7 +350,12 @@ def _holiday_label(
     if d in holiday_eve_names:
         return holiday_eve_names[d]
     next_name = holiday_names.get(d + timedelta(days=1))
-    if next_name:
+    if next_name and is_holiday_eve_date(
+        d,
+        holiday_names,
+        holiday_eve_names,
+        holiday_no_eve_dates,
+    ):
         return f"ערב {next_name}"
     return ""
 
@@ -334,8 +364,15 @@ def _weekday_header(
     holiday_names: Dict[date, str],
     holiday_eve_names: Dict[date, str] | None = None,
     holiday_display_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> str:
-    label = _holiday_label(d, holiday_names, holiday_eve_names, holiday_display_names)
+    label = _holiday_label(
+        d,
+        holiday_names,
+        holiday_eve_names,
+        holiday_display_names,
+        holiday_no_eve_dates,
+    )
     weekday = _WEEKDAY_LETTERS[d.weekday()]
     return f"{weekday} ({label})" if label else weekday
 
@@ -395,6 +432,7 @@ def _build_calendar_df(
     holiday_names: Dict[date, str] | None = None,
     holiday_eve_names: Dict[date, str] | None = None,
     holiday_display_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> pd.DataFrame:
     """Return DF = 2-row header + body + optional ‘un-assigned’ row."""
     holiday_names = holiday_names or {}
@@ -405,7 +443,13 @@ def _build_calendar_df(
 
     # Weekday first (bolded top row) then date row
     hdr1 = [""] + [
-        _weekday_header(d, holiday_names, holiday_eve_names, holiday_display_names)
+        _weekday_header(
+            d,
+            holiday_names,
+            holiday_eve_names,
+            holiday_display_names,
+            holiday_no_eve_dates,
+        )
         for d in seven_dates
     ]
     hdr2 = ["תפקיד"] + date_cols
@@ -480,6 +524,7 @@ def _write_block(
     grey_cols: Sequence[int] = (),
     holiday_names: Dict[date, str] | None = None,
     holiday_eve_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> int:
     """Write *df_block* (top-left at A<start_row>) – return next free row."""
     holiday_names = holiday_names or {}
@@ -495,7 +540,13 @@ def _write_block(
     highlight = [
         1 + i
         for i, d in enumerate(seven_dates, start=1)
-        if d.weekday() in (4, 5) or d in holiday_eve_names or (d + timedelta(days=1)) in holiday_names
+        if d.weekday() in (4, 5)
+        or is_holiday_eve_date(
+            d,
+            holiday_names,
+            holiday_eve_names,
+            holiday_no_eve_dates,
+        )
     ]
     holiday_cols = [
         1 + i
@@ -807,6 +858,7 @@ def _set_unassigned_formula_row(
     mon: int,
     holiday_names: Dict[date, str] | None = None,
     holiday_eve_names: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
 ) -> None:
     """
     Write the Excel formula row for '⚠️ לא שובצו' under one weekly block.
@@ -870,7 +922,12 @@ def _set_unassigned_formula_row(
             cell.fill = _BLUE
         elif d.weekday() in (4, 5):
             cell.fill = _ORANGE
-        elif d in holiday_eve_names or d + timedelta(days=1) in holiday_names:
+        elif is_holiday_eve_date(
+            d,
+            holiday_names,
+            holiday_eve_names,
+            holiday_no_eve_dates,
+        ):
             cell.fill = _ORANGE
 
 def _summary_names() -> List[str]:
@@ -1098,6 +1155,17 @@ def _build_toranut_summary_table(
             cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=2)
             cell.border = border
 
+    # These rows moved beyond their old template role/range. Copy the entire
+    # matching fill pattern, including role-specific blank/colored metric cells.
+    for name in ("גלינסקיה", "דלל"):
+        if name not in rows_by_name:
+            continue
+        role_names = TORANUT_SENIORS if name in TORANUT_SENIORS else TORANUT_RESIDENTS
+        reference_row = rows_by_name[role_names[0]]
+        target_row = rows_by_name[name]
+        for column in range(9, 18):
+            ws.cell(target_row, column).fill = copy(ws.cell(reference_row, column).fill)
+
     for r in range(4, row):
         for c in range(9, 18):
             ws.cell(r, c).border = border
@@ -1111,6 +1179,7 @@ def _build_sheet_toranut(
     holidays_named: Dict[date, str] | None = None,
     holiday_eve_names: Dict[date, str] | None = None,
     holidays_display_named: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
     nights_off_by_date: Dict[str, Sequence[str]] | None = None,
 ):
     """
@@ -1163,7 +1232,7 @@ def _build_sheet_toranut(
     # Names live in the generated summary table at I:Q.  Python writes static
     # hard blockers to R; the H formula handles current/adjacent resident-night
     # assignments so the pool updates immediately after a manual Excel change.
-    senior_list = "$I$5:$I$12"
+    senior_list = f"$I$5:$I${4 + len(TORANUT_SENIORS)}"
     resident_first_row = 5 + len(TORANUT_SENIORS)
     resident_last_row = resident_first_row + len(TORANUT_RESIDENTS) - 1
     resident_list = f"$I${resident_first_row}:$I${resident_last_row}"
@@ -1190,6 +1259,7 @@ def _build_sheet_toranut(
     holidays = set(holidays)
     holidays_named = holidays_named or {}
     holiday_eve_names = holiday_eve_names or {}
+    holiday_no_eve_dates = set(holiday_no_eve_dates or ())
     holidays_display_named = holidays_display_named or holidays_named
 
     first = date(year, mon, 1)
@@ -1200,7 +1270,13 @@ def _build_sheet_toranut(
 
         ws.cell(row_ptr, 2, cur.strftime("%d/%m/%Y"))                               # B תאריך
         day_label = _WEEKDAY_LETTERS[cur.weekday()]
-        holiday_label = _holiday_label(cur, holidays_named, holiday_eve_names, holidays_display_named)
+        holiday_label = _holiday_label(
+            cur,
+            holidays_named,
+            holiday_eve_names,
+            holidays_display_named,
+            holiday_no_eve_dates,
+        )
         if holiday_label:
             day_label = f"{day_label} ({holiday_label})"
 
@@ -1219,12 +1295,17 @@ def _build_sheet_toranut(
                     resident_shift,
                     assignments_by_date_name,
                     ignore_resident_night_assignments=True,
+                    monthly_caps=roster_df.attrs.get("resident_night_monthly_caps", {}),
                 ) is not None
                 for resident_shift in _RESIDENT_NIGHT_SHIFTS
             )
         }
         night_blocked_names = set(nights_off_by_date.get(d_iso, [])) if nights_off_by_date else set()
         night_blocked_names.update(static_blocked_residents)
+        night_blocked_names.update(
+            name for name in TORANUT_SENIORS
+            if eligibility_reason(name, d_iso, "כונן מיון") is not None
+        )
         night_blocked = ", ".join(sorted(night_blocked_names))
         ws.cell(row_ptr, 18, night_blocked)                                         # R
 
@@ -1267,7 +1348,12 @@ def _build_sheet_toranut(
             if d:
                 if d in holidays:
                     cell.fill = _BLUE
-                elif d.weekday() == 4 or d in holiday_eve_names or (d + timedelta(days=1)) in holidays:
+                elif d.weekday() == 4 or is_holiday_eve_date(
+                    d,
+                    holidays_named,
+                    holiday_eve_names,
+                    holiday_no_eve_dates,
+                ):
                     cell.fill = ORANGE
                 elif d.weekday() == 5:
                     cell.fill = YELLOW
@@ -1305,7 +1391,12 @@ def _build_sheet_toranut(
         if d:
             if d in holidays:
                 cell.fill = _BLUE
-            elif d.weekday() == 4 or d in holiday_eve_names or (d + timedelta(days=1)) in holidays:
+            elif d.weekday() == 4 or is_holiday_eve_date(
+                d,
+                holidays_named,
+                holiday_eve_names,
+                holiday_no_eve_dates,
+            ):
                 cell.fill = ORANGE
             elif d.weekday() == 5:
                 cell.fill = YELLOW
@@ -1345,7 +1436,7 @@ def _unmet_preferred_request_rows(
     mon: int,
     requests_df: pd.DataFrame | None,
 ) -> List[Dict[str, object]]:
-    """Return unmet resident preferences with causal scheduler explanations."""
+    """Return unmet resident and senior night preferences with causal explanations."""
 
     if requests_df is None or requests_df.empty:
         return []
@@ -1359,7 +1450,7 @@ def _unmet_preferred_request_rows(
     assigned_by_date_shift: Dict[tuple[str, str], List[str]] = {}
     for _, row in roster_df.iterrows():
         shift = str(row.get("Shift", ""))
-        if shift not in _RESIDENT_NIGHT_SHIFTS:
+        if shift not in _TORANUT_NIGHT_SHIFTS:
             continue
         assigned_by_date_shift[(str(row.get("Date", "")), shift)] = list(
             _names(str(row.get("Assigned", "")))
@@ -1375,20 +1466,23 @@ def _unmet_preferred_request_rows(
         preferred.items(),
         key=lambda item: (item[0][1], -item[1], item[0][0]),
     ):
-        if name not in TORANUT_RESIDENTS:
-            continue
         d_iso = requested_date.isoformat()
+        if name in TORANUT_RESIDENTS:
+            allowed_shifts = tuple(
+                shift
+                for shift in _RESIDENT_NIGHT_SHIFTS
+                if capability.get((name, shift), False)
+            )
+        elif capability.get((name, "כונן מיון"), False):
+            allowed_shifts = ("כונן מיון",)
+        else:
+            continue
         if any(
             name in assigned_by_date_shift.get((d_iso, shift), [])
-            for shift in _RESIDENT_NIGHT_SHIFTS
+            for shift in allowed_shifts
         ):
             continue
 
-        allowed_shifts = tuple(
-            shift
-            for shift in _RESIDENT_NIGHT_SHIFTS
-            if capability.get((name, shift), False)
-        )
         causal = causal_audit.get(f"{name}|{d_iso}")
         if isinstance(causal, Mapping):
             reason_code = str(causal.get("reason_code") or "diagnostic")
@@ -1436,6 +1530,19 @@ def _unmet_preferred_request_rows(
                 else:
                     reason_code = "diagnostic"
                     reason = "דורש בדיקה: ההעדפה הרכה שהסירה את הבקשה לא זוהתה"
+            elif reason_code == "senior_priority":
+                priority_stage = str(causal.get("priority_stage") or "")
+                priority_label = _SENIOR_PRIORITY_LABELS_HE.get(priority_stage)
+                if priority_label and replacement_label:
+                    reason = (
+                        f"הוחלף בתאריך אחר ({replacement_label}) לצורך "
+                        f"{priority_label}"
+                    )
+                elif priority_label:
+                    reason = f"ויתור לטובת {priority_label}"
+                else:
+                    reason_code = "diagnostic"
+                    reason = "דורש בדיקה: שלב איזון הכוננויות לא זוהה"
             elif reason_code == "request_competition":
                 block = str(causal.get("block") or "")
                 competing_names = str(causal.get("competing_names") or "").strip()
@@ -1476,17 +1583,24 @@ def _unmet_preferred_request_rows(
                     reason = f"דורש בדיקה: {block_label}"
         elif not allowed_shifts:
             reason_code = "hard_rule"
-            reason = "כלל קשיח: לא מוסמך לתורנות מתמחים"
+            reason = "כלל קשיח: לא מוסמך למשמרת הלילה המבוקשת"
         else:
-            reasons = {
-                shift: _resident_night_candidate_reason(
-                    name,
-                    requested_date,
-                    shift,
-                    assignments_by_date_name,
-                )
-                for shift in allowed_shifts
-            }
+            if name in TORANUT_RESIDENTS:
+                reasons = {
+                    shift: _resident_night_candidate_reason(
+                        name,
+                        requested_date,
+                        shift,
+                        assignments_by_date_name,
+                        monthly_caps=roster_df.attrs.get("resident_night_monthly_caps", {}),
+                    )
+                    for shift in allowed_shifts
+                }
+            else:
+                reasons = {
+                    shift: eligibility_reason(name, d_iso, shift)
+                    for shift in allowed_shifts
+                }
             hard_legal_shifts = [shift for shift, block in reasons.items() if block is None]
             if hard_legal_shifts:
                 if any(
@@ -1883,6 +1997,7 @@ def _build_toranut_explanation_sheet(
                         cur,
                         shift,
                         assignments_by_date_name,
+                        monthly_caps=roster_df.attrs.get("resident_night_monthly_caps", {}),
                     )
                     if reason:
                         blocked[name] = reason
@@ -1921,6 +2036,16 @@ def _build_toranut_explanation_sheet(
             )
             missing_count += 1
         cur += timedelta(days=1)
+    for shortfall in roster_df.attrs.get("resident_night_minimum_shortfalls", []):
+        name = str(shortfall["name"])
+        minimum = int(shortfall["minimum"])
+        assigned = int(shortfall["assigned"])
+        row_ptr = write_values(row_ptr, [
+            "חודשי", "", "תורנויות לילה", f"{name}: {assigned}/{minimum}", "",
+            f"מכסה מינימלית שלא הושלמה: {name}; נדרשו לפחות {minimum}, שובצו {assigned}. "
+            + str(shortfall.get("reason") or "לא נמצאה חלופה חוקית בחיפוש המוגבל"),
+        ])
+        missing_count += 1
     if not missing_count:
         ws.merge_cells(start_row=row_ptr, start_column=1, end_row=row_ptr, end_column=6)
         row_ptr = write_values(row_ptr, ["אין תורנויות חסרות"])
@@ -1972,7 +2097,7 @@ def _build_sheet_ovdim(ws):
     left_names = [
         "ברג", "ברטל", "גלינסקיה", "גנדלמן",
         "שמואל", "הסר", "כהן", "לקן", "דקל",
-        "עסלי", "פריאנטה", "קימיאגר", "קינן", "סעוב", "ארדשירוב", "שיר", "הרש", "שמעון"
+        "עסלי", "פריאנטה", "קימיאגר", "קינן", "סעוב", "ארדשירוב", "שיר", "דלל", "הרש", "שמעון"
     ]
     right_names = [
         "ערמון", "מיניוביץ'", "טולצ'ינסקי", "חדיג'ה",
@@ -2126,6 +2251,7 @@ def _build_sheet_yoatzim(
     holidays_named: Dict[date, str] | None = None,  # אופציונלי: שם החג לכל תאריך
     holiday_eve_names: Dict[date, str] | None = None,
     holidays_display_named: Dict[date, str] | None = None,
+    holiday_no_eve_dates: Iterable[date] | None = None,
     main_ref_by_date: Dict[str, str] | None = None  # NEW: date_iso -> "'YYYY-MM'!C$10"
 ):
     """
@@ -2175,6 +2301,7 @@ def _build_sheet_yoatzim(
     holidays_set = set(holidays or [])
     name_map = holidays_named or {}
     holiday_eve_names = holiday_eve_names or {}
+    holiday_no_eve_dates = set(holiday_no_eve_dates or ())
     display_name_map = holidays_display_named or name_map
 
     for _, row in subset.iterrows():
@@ -2183,7 +2310,13 @@ def _build_sheet_yoatzim(
         weekday_full = _WEEKDAY_FULL[d.weekday()]
 
         # תיוג ערב חג/חג בטור "יום"
-        label = _holiday_label(d, name_map, holiday_eve_names, display_name_map)
+        label = _holiday_label(
+            d,
+            name_map,
+            holiday_eve_names,
+            display_name_map,
+            holiday_no_eve_dates,
+        )
         label = f" ({label})" if label else ""
         day_text = f"{weekday_full}{label}"
 
@@ -2210,7 +2343,12 @@ def _build_sheet_yoatzim(
         # צבעים: כחול גובר על כתום
         if d in holidays_set:
             fill = _BLUE
-        elif d in holiday_eve_names or (d + timedelta(days=1)) in holidays_set:
+        elif is_holiday_eve_date(
+            d,
+            name_map,
+            holiday_eve_names,
+            holiday_no_eve_dates,
+        ):
             fill = _ORANGE
         elif d.weekday() in (4, 5):  # Fri/Sat
             fill = _ORANGE
@@ -2302,6 +2440,7 @@ def export_month_to_xlsx(
     tables = backend_tables()
     holiday_names = holiday_names_from_tables(tables)
     holiday_eve_names = holiday_eve_names_from_tables(tables)
+    holiday_no_eve_dates = holiday_no_eve_dates_from_tables(tables)
     holiday_display_names = holiday_display_names_from_tables(tables)
     holidays = set(holiday_names)
 
@@ -2450,6 +2589,7 @@ def export_month_to_xlsx(
             holiday_names=holiday_names,
             holiday_eve_names=holiday_eve_names,
             holiday_display_names=holiday_display_names,
+            holiday_no_eve_dates=holiday_no_eve_dates,
         )
 
         grey_cols = [1 + i for i, d in enumerate(seven, start=1) if d.month != mon]
@@ -2462,6 +2602,7 @@ def export_month_to_xlsx(
             grey_cols=grey_cols,
             holiday_names=holiday_names,
             holiday_eve_names=holiday_eve_names,
+            holiday_no_eve_dates=holiday_no_eve_dates,
         )
 
         # Reinsert the Excel formula row for 'לא שובצו'
@@ -2472,6 +2613,7 @@ def export_month_to_xlsx(
             mon=mon,
             holiday_names=holiday_names,
             holiday_eve_names=holiday_eve_names,
+            holiday_no_eve_dates=holiday_no_eve_dates,
         )
 
         # Rebuild lookup formulas on the main month sheet after the block was written
@@ -2548,6 +2690,7 @@ def export_month_to_xlsx(
         holidays_named=holiday_names,
         holiday_eve_names=holiday_eve_names,
         holidays_display_named=holiday_display_names,
+        holiday_no_eve_dates=holiday_no_eve_dates,
         nights_off_by_date=nights_off_by_date,
     )
     _build_toranut_explanation_sheet(
@@ -2574,6 +2717,7 @@ def export_month_to_xlsx(
         holidays_named=holiday_names,
         holiday_eve_names=holiday_eve_names,
         holidays_display_named=holiday_display_names,
+        holiday_no_eve_dates=holiday_no_eve_dates,
         main_ref_by_date=yoatz_ref_by_date,
     )
 

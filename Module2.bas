@@ -57,7 +57,9 @@ Public Sub RecolorDuplicateNamesAllForSheet(ByVal ws As Worksheet, Optional ByVa
     
     Dim morningRows As Collection
     Dim nightRows As Collection
+    Dim residentNightRows As Collection
     Dim offRows As Collection
+    Dim rotationRows As Collection
 
     r = 1
     Do While r <= lastRow
@@ -67,7 +69,9 @@ Public Sub RecolorDuplicateNamesAllForSheet(ByVal ws As Worksheet, Optional ByVa
             
             Set morningRows = New Collection
             Set nightRows = New Collection
+            Set residentNightRows = New Collection
             Set offRows = New Collection
+            Set rotationRows = New Collection
             
             Do While dataRow <= lastRow
                 shiftName = SafeCStr(ws.Cells(dataRow, 1).Value2)
@@ -75,6 +79,7 @@ Public Sub RecolorDuplicateNamesAllForSheet(ByVal ws As Worksheet, Optional ByVa
                 
                 If IsNightShift(shiftName) Then
                     nightRows.Add dataRow
+                    If IsResidentNightShift(shiftName) Then residentNightRows.Add dataRow
                 ElseIf IsOffWarningShift(shiftName) Then
                     offRows.Add dataRow
                     morningRows.Add dataRow
@@ -82,12 +87,13 @@ Public Sub RecolorDuplicateNamesAllForSheet(ByVal ws As Worksheet, Optional ByVa
                     ' Ignore excluded shifts
                 Else
                     morningRows.Add dataRow
+                    If IsRotationShift(shiftName) Then rotationRows.Add dataRow
                 End If
                 dataRow = dataRow + 1
             Loop
             
             For colIdx = COL_FIRST To COL_LAST
-                ColorConflictsInBlock ws, colIdx, morningRows, nightRows, offRows
+                ColorConflictsInBlock ws, colIdx, morningRows, nightRows, residentNightRows, offRows, rotationRows
             Next colIdx
             
             r = dataRow ' skip past this block
@@ -124,6 +130,16 @@ Private Function IsNightShift(ByVal shiftName As String) As Boolean
     IsNightShift = (key = NormalizeKey(HebToranMion()) _
         Or key = NormalizeKey(HebToranMion2()) _
         Or key = NormalizeKey(HebConanMion()))
+End Function
+
+Private Function IsResidentNightShift(ByVal shiftName As String) As Boolean
+    Dim key As String: key = NormalizeKey(shiftName)
+    IsResidentNightShift = (key = NormalizeKey(HebToranMion()) _
+        Or key = NormalizeKey(HebToranMion2()))
+End Function
+
+Private Function IsRotationShift(ByVal shiftName As String) As Boolean
+    IsRotationShift = (NormalizeKey(shiftName) = NormalizeKey(HebRotation()))
 End Function
 
 Private Function IsOffWarningShift(ByVal shiftName As String) As Boolean
@@ -168,6 +184,10 @@ Private Function HebAlternate() As String
     HebAlternate = ChrW$(&H05D7) & ChrW$(&H05DC) & ChrW$(&H05D5) & ChrW$(&H05E4) & ChrW$(&H05D9)
 End Function
 
+Private Function HebRotation() As String
+    HebRotation = ChrW$(&H05E8) & ChrW$(&H05D5) & ChrW$(&H05D8) & ChrW$(&H05E6) & ChrW$(&H05D9) & ChrW$(&H05D4)
+End Function
+
 Private Function HebDayAdmission() As String
     HebDayAdmission = ChrW$(&H05D0) & ChrW$(&H05E9) & ChrW$(&H05E4) & ChrW$(&H05D5) & ChrW$(&H05D6) & " " & ChrW$(&H05D9) & ChrW$(&H05D5) & ChrW$(&H05DD)
 End Function
@@ -176,22 +196,29 @@ Private Function HebIntubation() As String
     HebIntubation = ChrW$(&H05D0) & ChrW$(&H05D9) & ChrW$(&H05E0) & ChrW$(&H05D8) & ChrW$(&H05D5) & ChrW$(&H05D1) & ChrW$(&H05E6) & ChrW$(&H05D9) & ChrW$(&H05D4)
 End Function
 
-Private Sub ColorConflictsInBlock(ByVal ws As Worksheet, ByVal colIdx As Long, ByVal morningRows As Collection, ByVal nightRows As Collection, ByVal offRows As Collection)
+Private Sub ColorConflictsInBlock(ByVal ws As Worksheet, ByVal colIdx As Long, ByVal morningRows As Collection, ByVal nightRows As Collection, ByVal residentNightRows As Collection, ByVal offRows As Collection, ByVal rotationRows As Collection)
     Dim morningCounts As Object: Set morningCounts = NewDictionary()
     Dim nightCounts As Object: Set nightCounts = NewDictionary()
+    Dim residentNightCounts As Object: Set residentNightCounts = NewDictionary()
     Dim offCounts As Object: Set offCounts = NewDictionary()
+    Dim rotationCounts As Object: Set rotationCounts = NewDictionary()
 
     CountTokensInRows ws, colIdx, morningRows, morningCounts
     CountTokensInRows ws, colIdx, nightRows, nightCounts
+    CountTokensInRows ws, colIdx, residentNightRows, residentNightCounts
     CountTokensInRows ws, colIdx, offRows, offCounts
+    CountTokensInRows ws, colIdx, rotationRows, rotationCounts
 
     Dim morningDuplicates As Object: Set morningDuplicates = KeysWithMinimumCount(morningCounts, 2)
     Dim nightDuplicates As Object: Set nightDuplicates = KeysWithMinimumCount(nightCounts, 2)
     Dim offNightWarnings As Object: Set offNightWarnings = IntersectKeys(nightCounts, offCounts)
+    Dim rotationNightWarnings As Object: Set rotationNightWarnings = IntersectKeys(residentNightCounts, rotationCounts)
 
     ColorRowsByKeys ws, colIdx, morningRows, morningDuplicates, COLOR_DUP
     ColorRowsByKeys ws, colIdx, nightRows, offNightWarnings, COLOR_WARN
     ColorRowsByKeys ws, colIdx, offRows, offNightWarnings, COLOR_WARN
+    ColorRowsByKeys ws, colIdx, residentNightRows, rotationNightWarnings, COLOR_WARN
+    ColorRowsByKeys ws, colIdx, rotationRows, rotationNightWarnings, COLOR_WARN
     ColorRowsByKeys ws, colIdx, nightRows, nightDuplicates, COLOR_DUP
 End Sub
 
