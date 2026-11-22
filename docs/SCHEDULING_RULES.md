@@ -44,7 +44,7 @@ Use this order when rules compete:
 
 1. Hard eligibility and safety constraints.
 2. Fixed assignments (`שיבוצים קבועים`).
-3. The protected resident-duty optimization order below, including previous-month total-duty compensation inside the total-fairness stage.
+3. The protected resident-duty optimization order below, including two-month historical duty compensation inside the total-fairness stage.
 4. Other balancing and pairing preferences.
 5. Preferred/requested dates as seeding guidance.
 6. Remaining history and recency measures as exact tie-breakers only.
@@ -97,10 +97,10 @@ A lower item may improve only while every higher item remains equal. Do not reor
 ### Total-Duty Fairness
 
 - Among active, legally participating residents, the final total-duty spread should be no greater than 1 whenever legally feasible.
-- Evaluate total-duty fairness lexicographically as: current-month spread, current-month squared load, combined previous-plus-current-month spread, then combined squared load. This keeps current-month fairness absolute while moving previous-month compensation ahead of weekend, Saturday, sandwich, duty-type, and request tie-breaks.
-- In an otherwise equal current-month split such as 6/7 duties, prefer giving 6 to a resident who carried more duties in the previous month and 7 to a resident who carried fewer, when a legal movable assignment makes that possible.
-- Previous-month workload may decide *which* resident receives the high or low side of an equally fair current-month distribution. It must never justify increasing the current-month spread or squared load, leaving a duty empty, moving a protected fixed assignment, or violating a hard rule.
-- Later balancing stages must preserve both the current-month and previous-month-compensation components of the completed total-fairness result.
+- Evaluate total-duty fairness lexicographically as: current-month spread, current-month squared load, spread across the current month plus the two preceding calendar months, then combined squared load. History can choose between equally fair current-month outcomes before weekend, Saturday, sandwich, duty-type and request tie-breaks.
+- In an otherwise equal current-month split such as 6/7 duties, prefer giving 6 to a resident who carried more duties across the previous two months and 7 to a resident who carried fewer, when a legal movable assignment makes that possible. Use finalized roster history. Read detailed resident duty rows first, with a per-month summary fallback. A month with neither source contributes no counts.
+- Historical workload may decide *which* resident receives the high or low side of an equally fair current-month distribution. It must never justify increasing the current-month spread or squared load, leaving a duty empty, moving a protected fixed assignment, or violating a hard rule.
+- Later balancing stages must preserve both the current-month and historical components of the completed total-fairness result.
 - If a spread greater than 1 is genuinely unavoidable, keep all hard rules and emit a useful diagnostic instead of silently accepting the result or violating safety.
 - A worker who cannot participate in the month must not distort the fairness pool.
 - Fairness and history comparisons use the flexible resident pool: residents with at least one movable resident duty or legal capacity to receive one. A resident whose duties are all protected and who cannot legally receive a movable duty remains assigned but does not distort the flexible comparison target.
@@ -128,10 +128,10 @@ A sandwich is an alternating-night pair for the same resident on dates `D` and `
 - Recompute that percentage from the live trial roster after every seed, swap, and balancing repair. Do not freeze it from the initial request list or use a worker-level cached explanation. Equal request-class removals should preferentially come from the resident whose other-request approval percentage is higher.
 - Across rosters with the same number and classes of fulfilled requests, prefer distributing approvals instead of repeatedly fulfilling requests for the same resident. This remains guidance outside the protected core: any genuine improvement in priorities 1–7 may still displace a request.
 - A preferred date cannot override a hard rule or any protected optimization objective.
-- Previous-month **total-duty** compensation is part of the protected total-fairness stage as described above; it is not deferred until after preferred requests.
-- Other history and recency measures are consulted only when the entire protected core and the preferred-request coverage/distribution result are equal. These residual measures include rolling weekends, rolling sandwiches, recent-duty spacing, and duty-type compensation.
+- Two-month **total-duty** compensation is part of the protected total-fairness stage as described above; it is not deferred until after preferred requests.
+- Other resident history and recency measures are consulted only when the entire protected core and the preferred-request coverage/distribution result are equal. These residual measures include rolling weekends, rolling sandwiches, recent-duty spacing, and duty-type compensation. Rolling resident weekend and sandwich measures and the historical part of senior on-call weekend balance use the same two preceding calendar months.
 - Residual history must never worsen the protected core or preferred-request coverage/distribution. Deterministic jitter/name ordering is used only after both are equal.
-- When several movable assignments provide the same previous-month total compensation, examine non-requested assignments before requested assignments. A requested assignment may be displaced only when no legal equally balanced alternative is found.
+- When several movable assignments provide the same historical total compensation, examine non-requested assignments before requested assignments. A requested assignment may be displaced only when no legal equally balanced alternative is found.
 - If the history/recency tie-break displaces a seeded preferred date, record that exact stage and the alternate date received by the resident instead of emitting an untracked-removal diagnostic.
 
 ### Active and New Workers
@@ -182,6 +182,8 @@ Legacy weekly clinic metadata such as `מרפאות קבועות` may support lo
 - Friday-morning balance is stronger than the preference that Friday `כונן מיון` and `אטנדינג` be the same person.
 - Therefore, use the same senior for Friday `כונן מיון` and `אטנדינג` only when doing so does not worsen the protected Friday-morning distribution.
 - When a Friday `כונן מיון` comes from `שיבוצים קבועים`, keep that fixed senior as on-call and try to use the same person for `אטנדינג` only if Friday balance, hard eligibility, and row capacity allow it.
+
+- `גלינסקיה` targets one Friday morning if she did no Friday morning in the immediately preceding month's detailed finalized history, and zero if she did. Multiple eligible roles on one date count once. `כונן מיון` alone and Fridays from older months do not trigger a skip. With no detailed previous Friday morning in history she is due. Apply the cadence to automatic assignments, honor legal fixed assignments, and log a target mismatch if a fixed assignment or limited legal placement prevents it. The Friday morning cadence is separate from שמעון's special rules and from the two-month balancing totals.
 
 ### Friday/Saturday On-Call Pair
 

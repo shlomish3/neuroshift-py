@@ -92,6 +92,9 @@ DUAL_OK = frozenset(_day_night_pairs | _bakir_pairs | _extra_pairs)
 USE_SIMPLE_FORM = 1
 CURRENT_TARGET_MONTH: str | None = None  # e.g. "2025-11"
 
+# Role is independent of permission to perform senior night/on-call shifts.
+SENIOR_ROLE_OVERRIDES = frozenset({"גלינסקיה"})
+
 # ───────────────────────
 # Email → Official Hebrew name
 # ───────────────────────

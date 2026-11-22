@@ -18,7 +18,7 @@ External contracts
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Callable, Dict, Mapping, NamedTuple, Set
 
 import hashlib
@@ -125,6 +125,8 @@ SHIMON_NAME = "\u05e9\u05de\u05e2\u05d5\u05df"
 BARTAL_NAME = "\u05d1\u05e8\u05d8\u05dc"
 KINAN_NAME = "\u05e7\u05d9\u05e0\u05df"
 SHIMON_KONEN_TARGET = 2
+BALANCING_HISTORY_MONTHS = 2
+ALTERNATING_FRIDAY_MORNING_WORKERS = frozenset({GLINSKAYA_NAME})
 EEG_SOFT_CAPS = {
     KINAN_NAME: 2,
     BARTAL_NAME: 6,
@@ -364,7 +366,7 @@ def _resident_total_fairness_objective(
     rolling_counts: Mapping[str, int],
     pool: Set[str],
 ) -> tuple[int, int, int, int]:
-    """Balance this month first, then compensate previous-month workload.
+    """Balance this month first, then compensate historical workload.
 
     The rolling components can only decide between outcomes with identical
     current-month spread and square load.  They therefore choose *which*
@@ -584,6 +586,10 @@ def _has_any_shift(daily_assignments: Dict[date, Dict[str, Set[str]]], d: date, 
 
 
 def _parse_history_date(value) -> date | None:
+    if pd.isna(value):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     parsed = pd.to_datetime(value, format="mixed", dayfirst=True, errors="coerce")
@@ -708,6 +714,97 @@ def _previous_month_duty_summary(
             shimon_friday = True
 
     return night_counts, weekend_counts, shimon_friday, True
+
+
+class DutyHistory(NamedTuple):
+    resident_nights: Counter
+    resident_weekends: Counter
+    resident_night_dates: dict[str, set[date]]
+    senior_weekends: Counter
+    shimon_worked_friday: bool
+    friday_morning_targets: dict[str, int]
+
+
+def _load_balancing_history(
+    history: pd.DataFrame,
+    summary: pd.DataFrame,
+    first_day: date,
+) -> DutyHistory:
+    """Sum the last two calendar months and use the latest month for cadence."""
+    month_starts = []
+    month_start = first_day
+    for _ in range(BALANCING_HISTORY_MONTHS):
+        month_start = (month_start - timedelta(days=1)).replace(day=1)
+        month_starts.append(month_start)
+    latest_month = month_starts[0]
+    nights_by_month: dict[date, Counter] = defaultdict(Counter)
+    weekends_by_month: dict[date, Counter] = defaultdict(Counter)
+    night_dates: dict[str, set[date]] = defaultdict(set)
+    senior_weekends = Counter()
+    friday_morning_targets = dict.fromkeys(ALTERNATING_FRIDAY_MORNING_WORKERS, 1)
+    shimon_worked_friday = False
+    seen: set[tuple[date, str, str]] = set()
+    if {"Date", "Name", "Shift"}.issubset(history.columns):
+        for value, worker, role in history[["Date", "Name", "Shift"]].itertuples(index=False, name=None):
+            d = _parse_history_date(value)
+            name, shift = str(worker).strip(), str(role).strip()
+            if d is None or not (month_starts[-1] <= d < first_day) or not name or not shift:
+                continue
+            key = (d, name, shift)
+            if key in seen:
+                continue
+            seen.add(key)
+            month_start = d.replace(day=1)
+            if month_start == latest_month and d.weekday() == 4:
+                if name == SHIMON_NAME:
+                    shimon_worked_friday = True
+                if name in friday_morning_targets and shift in FRIDAY_DAY_BALANCE_SHIFTS:
+                    friday_morning_targets[name] = 0
+            if shift in RESIDENT_NIGHT_SHIFTS:
+                nights_by_month[month_start][name] += 1
+                night_dates[name].add(d)
+                if d.weekday() in (4, 5):
+                    weekends_by_month[month_start][name] += 1
+            elif shift == KONEN_MION_SHIFT and d.weekday() in (4, 5):
+                senior_weekends[name] += 1
+
+    resident_nights, resident_weekends = Counter(), Counter()
+    for month_start in month_starts:
+        summary_nights, summary_weekends, summary_shimon_friday, _ = (
+            _previous_month_duty_summary(summary, month_start.strftime("%Y-%m"))
+        )
+        # A month with detailed resident rows takes precedence over its summary.
+        # The other month may still need the legacy summary as a fallback.
+        if nights_by_month[month_start]:
+            resident_nights.update(nights_by_month[month_start])
+            resident_weekends.update(weekends_by_month[month_start])
+        else:
+            resident_nights.update(summary_nights)
+            resident_weekends.update(summary_weekends)
+        if month_start == latest_month:
+            shimon_worked_friday |= summary_shimon_friday
+    return DutyHistory(
+        resident_nights, resident_weekends, night_dates, senior_weekends,
+        shimon_worked_friday, friday_morning_targets,
+    )
+
+
+def _friday_morning_cadence_allows(
+    name: str,
+    shift: str,
+    day: date,
+    targets: Mapping[str, int],
+    assignments: Mapping[date, Mapping[str, set[str]]],
+) -> bool:
+    if day.weekday() != 4 or shift not in FRIDAY_DAY_BALANCE_SHIFTS or name not in targets:
+        return True
+    if targets[name] == 0:
+        return False
+    return not any(
+        other_day.weekday() == 4 and other_day != day
+        and FRIDAY_DAY_BALANCE_SHIFTS.intersection(by_name.get(name, ()))
+        for other_day, by_name in assignments.items()
+    )
 
 
 def _friday_night_morning_penalty(
@@ -849,7 +946,7 @@ def _resident_sandwich_pairs_from_dates(
 ) -> list[tuple[str, date, date]]:
     """Return resident-night pairs separated by one night off.
 
-    If ``movable_dates`` is supplied, previous-month-only pairs stay out of
+    If ``movable_dates`` is supplied, past-only pairs stay out of
     repair searches while cross-month pairs remain visible.
     """
     sandwiches: list[tuple[str, date, date]] = []
@@ -1092,9 +1189,8 @@ def auto_assign(
         logger.warning("Failed to identify availability-form submitters: %s: %r", type(e).__name__, e)
         availability_submitters = set()
 
-    # Per-shift fairness starts fresh each generated month. Imported history is
-    # used for night-duty recency and month-boundary blocking, not lifetime shift
-    # counts such as "worked מיון many times last month".
+    # Per-shift fairness starts fresh each month. Rolling duty compensation
+    # uses the separate historical workload counts below.
     history: Dict[str, Counter] = defaultdict(Counter)
 
     last_night: Dict[str, date] = {}
@@ -1113,57 +1209,17 @@ def auto_assign(
     yr, mon = map(int, month.split("-"))
     first_day = date(yr, mon, 1)
     prev_day = first_day - timedelta(days=1)
-    prev_month_first = prev_day.replace(day=1)
-    prev_month_str = prev_month_first.strftime("%Y-%m")
-    previous_resident_night_counts = Counter()
-    previous_resident_weekend_counts = Counter()
-    previous_senior_night_counts = Counter()
-    previous_senior_weekend_counts = Counter()
-    previous_resident_night_dates: Dict[str, Set[date]] = defaultdict(set)
-    previous_shimon_friday = False
-    (
-        summary_night_counts,
-        summary_weekend_counts,
-        summary_shimon_friday,
-        loaded_previous_summary,
-    ) = _previous_month_duty_summary(
+    duty_history = _load_balancing_history(
+        hist_df,
         tbl.get("history_summary", pd.DataFrame()),
-        prev_month_str,
+        first_day,
     )
-    if loaded_previous_summary:
-        previous_resident_night_counts.update(summary_night_counts)
-        previous_resident_weekend_counts.update(summary_weekend_counts)
-        previous_shimon_friday = summary_shimon_friday
-    raw_resident_night_counts = Counter()
-    raw_resident_weekend_counts = Counter()
-    raw_senior_night_counts = Counter()
-    raw_senior_weekend_counts = Counter()
-    if not hist_df.empty and {"Date", "Name", "Shift"}.issubset(hist_df.columns):
-        for _, r in hist_df.iterrows():
-            hist_date = _parse_history_date(r["Date"])
-            if hist_date is None or not (prev_month_first <= hist_date <= prev_day):
-                continue
-            name = str(r["Name"]).strip()
-            shift = str(r["Shift"]).strip()
-            if name == SHIMON_NAME and hist_date.weekday() == 4:
-                previous_shimon_friday = True
-            if name and shift in RESIDENT_NIGHT_SHIFTS:
-                previous_resident_night_dates[name].add(hist_date)
-                raw_resident_night_counts[name] += 1
-                if hist_date.weekday() in (4, 5):
-                    raw_resident_weekend_counts[name] += 1
-            elif name and shift == KONEN_MION_SHIFT:
-                raw_senior_night_counts[name] += 1
-                if hist_date.weekday() in (4, 5):
-                    raw_senior_weekend_counts[name] += 1
-
-    if raw_resident_night_counts:
-        previous_resident_night_counts.clear()
-        previous_resident_night_counts.update(raw_resident_night_counts)
-        previous_resident_weekend_counts.clear()
-        previous_resident_weekend_counts.update(raw_resident_weekend_counts)
-    previous_senior_night_counts.update(raw_senior_night_counts)
-    previous_senior_weekend_counts.update(raw_senior_weekend_counts)
+    previous_resident_night_counts = duty_history.resident_nights
+    previous_resident_weekend_counts = duty_history.resident_weekends
+    previous_resident_night_dates = duty_history.resident_night_dates
+    previous_senior_weekend_counts = duty_history.senior_weekends
+    previous_shimon_friday = duty_history.shimon_worked_friday
+    friday_morning_targets = duty_history.friday_morning_targets
 
     previous_after_duty_names: list[str] = []
     if not hist_df.empty and {"Date", "Name", "Shift"}.issubset(hist_df.columns):
@@ -1194,7 +1250,7 @@ def auto_assign(
                 previous_resident_sandwich_counts[name] += 1
     if previous_resident_sandwich_counts:
         logger.info(
-            "Previous-month resident sandwich counts loaded: %s",
+            "Historical resident sandwich counts loaded: %s",
             dict(sorted(previous_resident_sandwich_counts.items())),
         )
 
@@ -1264,6 +1320,13 @@ def auto_assign(
         )
         shift_type = str(kwargs.get("shift_type") or "")
         shift_date = kwargs.get("shift_date")
+        if isinstance(shift_date, date) and shift_date.weekday() == 4 and shift_type in FRIDAY_DAY_BALANCE_SHIFTS:
+            eligible = [
+                name for name in eligible
+                if _friday_morning_cadence_allows(
+                    name, shift_type, shift_date, friday_morning_targets, daily_assignments,
+                )
+            ]
         if shift_type in RESIDENT_NIGHT_SHIFTS and isinstance(shift_date, date):
             eligible = [
                 name
@@ -1846,7 +1909,16 @@ def auto_assign(
         return 2
 
     def _friday_work_key(name: str, shift_type: str, d: date) -> tuple[int, ...]:
-        if d.weekday() != 4 or shift_type not in FRIDAY_TOTAL_SHIFTS:
+        if d.weekday() != 4:
+            return (0, 0, 0, 0)
+
+        if (
+            shift_type in FRIDAY_DAY_BALANCE_SHIFTS
+            and friday_morning_targets.get(name) == 1
+            and senior_friday_day_counts[name] == 0
+        ):
+            return (-1, 1, _friday_konen_pair_rank(name, d), 0)
+        if shift_type not in FRIDAY_TOTAL_SHIFTS:
             return (0, 0, 0, 0)
 
         if _is_senior_name(name):
@@ -1867,9 +1939,9 @@ def auto_assign(
         return (1, 2, friday_day_counts[name], projected)
 
     def _record_friday_assignment(name: str, shift_type: str, d: date) -> None:
-        if d.weekday() != 4 or shift_type not in FRIDAY_TOTAL_SHIFTS:
+        if d.weekday() != 4:
             return
-        if d not in friday_dates_by_name[name]:
+        if shift_type in FRIDAY_TOTAL_SHIFTS and d not in friday_dates_by_name[name]:
             friday_dates_by_name[name].add(d)
             friday_day_counts[name] += 1
         if (
@@ -1943,6 +2015,14 @@ def auto_assign(
         last_night_map: Dict[str, date] | None = None,
     ) -> bool:
         if name not in worker_names_set:
+            return False
+        if (
+            shift_date.weekday() == 4
+            and shift_type in FRIDAY_DAY_BALANCE_SHIFTS
+            and not _friday_morning_cadence_allows(
+                name, shift_type, shift_date, friday_morning_targets, daily_assignments,
+            )
+        ):
             return False
         if eligibility_reason(name, shift_date.isoformat(), shift_type) is not None:
             return False
@@ -2408,7 +2488,7 @@ def auto_assign(
 
     def _resident_type_compensation_key(name: str, shift_type: str) -> int:
         """
-        Residents who carried a heavier previous month should, when otherwise
+        Residents who carried a heavier recent workload should, when otherwise
         fair, be compensated with fewer ת.מיון and relatively more ת.מיון 2.
         Lower is better.
         """
@@ -6836,7 +6916,7 @@ def auto_assign(
                 idx,
                 high_name,
                 preferred_names=eligible_lows,
-                reason="resident previous-month total compensation",
+                reason="resident two-month history compensation",
                 allow_sandwich=True,
                 require_preferred_names=True,
                 required_stage="total",
@@ -6844,7 +6924,7 @@ def auto_assign(
                 after_metrics = _resident_priority_metrics()
                 if _resident_stage_improves(before_metrics, after_metrics, "total"):
                     logger.info(
-                        "resident previous-month compensation: %s %s %s replaced; total %s -> %s",
+                        "resident two-month history compensation: %s %s %s replaced; total %s -> %s",
                         shift_date.isoformat(),
                         shift_type,
                         high_name,
@@ -6860,7 +6940,7 @@ def auto_assign(
         return False
 
     def _repair_resident_rolling_total_balance(max_steps: int = 20) -> int:
-        label = "resident_previous_month_total_compensation"
+        label = "resident_history_total_compensation"
         if _repair_noop_cached(label):
             return 0
         repaired = 0
@@ -7300,6 +7380,7 @@ def auto_assign(
             if (d, shift, victim) not in fixed_assignment_keys
             and (d, shift, victim) not in mandatory_personal_assignment_keys
             and not _is_protected_friday_pair(d, victim, shift)
+            and friday_morning_targets.get(victim) != 1
         ]
         victim_options.extend(
             sorted(
@@ -7368,7 +7449,7 @@ def auto_assign(
             for (name, shift), ok in worker_shift_lut.items()
             if ok and shift in FRIDAY_DAY_BALANCE_SHIFTS
         }
-        return assigned | capable
+        return {name for name in assigned | capable if friday_morning_targets.get(name) != 0}
 
     def _senior_friday_day_pool() -> set[str]:
         assigned = {
@@ -7383,22 +7464,24 @@ def auto_assign(
                 for shift in FRIDAY_DAY_BALANCE_SHIFTS
             )
         }
-        return assigned | capable
+        return {name for name in assigned | capable if friday_morning_targets.get(name) != 0}
 
-    def _senior_friday_day_objective() -> tuple[int, int]:
-        return _friday_count_objective(
-            senior_friday_day_counts,
-            _senior_friday_day_pool(),
+    def _senior_friday_day_objective() -> tuple[int, int, int]:
+        pool = _senior_friday_day_pool()
+        missing_targets = sum(
+            friday_morning_targets.get(name) == 1 and not senior_friday_day_counts[name]
+            for name in pool
         )
+        return (missing_targets, *_friday_count_objective(senior_friday_day_counts, pool))
 
-    def _friday_day_objective() -> tuple[int, int, int, int]:
+    def _friday_day_objective() -> tuple[int, int, int, int, int]:
         return (
             *_senior_friday_day_objective(),
             *_friday_count_objective(friday_day_counts, _friday_day_pool()),
         )
 
     def _try_senior_friday_direct_replacement() -> bool:
-        """Transfer a Friday role from a senior with 2+ Fridays to one with 0/1."""
+        """Improve due Friday targets and balance the remaining Friday work."""
 
         pool = _senior_friday_day_pool()
         if not pool:
@@ -7416,7 +7499,7 @@ def auto_assign(
             shift = str(row.Shift)
             current = _name_list(row.Assigned)
             for high_name in current:
-                if high_name not in pool or counts[high_name] <= 1:
+                if high_name not in pool:
                     continue
                 if (
                     (d, shift, high_name) in fixed_assignment_keys
@@ -7426,7 +7509,8 @@ def auto_assign(
                 for low_name in pool:
                     if low_name == high_name or low_name in current:
                         continue
-                    if counts[high_name] - counts[low_name] <= 1:
+                    due = friday_morning_targets.get(low_name) == 1 and counts[low_name] == 0
+                    if not due and counts[high_name] - counts[low_name] <= 1:
                         continue
                     other_friday_work = (
                         daily_assignments.get(d, {}).get(high_name, set())
@@ -9708,6 +9792,14 @@ def auto_assign(
             "Absolute-final rotation reserve restoration changed %d daytime assignments",
             absolute_final_rotation_restores,
         )
+    _rebuild_live_counters_from_roster()
+    for name, target in friday_morning_targets.items():
+        count = senior_friday_day_counts[name]
+        if count != target and (count or name in _senior_friday_day_pool()):
+            logger.warning(
+                "Friday morning cadence for %s in %s: target=%d, assigned=%d, dates=%s",
+                name, month, target, count, sorted(senior_friday_day_dates_by_name[name]),
+            )
     report_progress(97, "מסמן שיבוצים חסרים")
     final_missing_rows = _mark_missing_required_rows()
     if final_missing_rows:

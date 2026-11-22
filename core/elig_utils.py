@@ -152,5 +152,9 @@ def weekday_letter(date_iso: str) -> str:
 
 
 def is_senior(name: str, lut: Dict[Tuple[str, str], bool]) -> bool:
-    """Return True if the worker is a senior (כונן מיון or בכיר מיון)."""
-    return lut.get((name, "כונן מיון"), False) or lut.get((name, "בכיר מיון"), False)
+    """Recognize explicit senior roles without enabling night capabilities."""
+    return (
+        name in constants.SENIOR_ROLE_OVERRIDES
+        or lut.get((name, "כונן מיון"), False)
+        or lut.get((name, "בכיר מיון"), False)
+    )
