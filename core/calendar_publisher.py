@@ -5,14 +5,14 @@ from contextlib import contextmanager
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import secrets
 from urllib.parse import urlencode
 
-from core.personal_calendars import (WorkbookDuties, event_changes, holiday_day_types,
+from core.personal_calendars import (NIGHT_SHIFTS, WorkbookDuties, calendar_end, event_changes, holiday_day_types,
                                     make_event, read_workbook, render_calendar, calendar_filename, POLICY)
 from core.calendar_sheet import (XLSX_MIME, LINKS_TAB, update_workbook,
                                  read_snapshot, read_subscription_rows, subscription_rows)
@@ -50,10 +50,11 @@ def published_months(state: dict) -> dict[str, dict]:
     # Read the existing pilot without replacing its IDs, keys or November data.
     months = {}
     types = state.get('holiday_snapshot', {}).get('day_types', {})
+    policy = {'same_day_end': False, **(state.get('timing_policy') or {})}
     for record in state.get('records', []):
         month = record['Date'][:7]
         entry = months.setdefault(month, {'events': [], 'source_path': state.get('source_path', '')})
-        entry['events'].append(make_event(record, types, state.get('timing_policy')))
+        entry['events'].append(make_event(record, types, policy))
     return months
 
 
@@ -275,7 +276,8 @@ class CalendarPublisher:
                 raise RuntimeError('קובץ ה-Excel השתנה מאז התצוגה המקדימה. יש להכין תצוגה חדשה.')
             names = {e['Name'] for e in preview.events}
             if (not any(preview.counts[k] for k in ('added', 'removed', 'changed'))
-                    and state.get('calendar_naming_version') == NAMING_VERSION):
+                    and state.get('calendar_naming_version') == NAMING_VERSION
+                    and state.get('timing_policy') == POLICY):
                 return PublishResult(preview.month, False, True, len(names), 'אין שינויים לפרסום. היומנים כבר תואמים לסידור שנבחר.')
             months = published_months(state)
             months[preview.month] = {'events': list(preview.events), 'source_path': preview.workbook.source_path,
@@ -328,8 +330,7 @@ class CalendarPublisher:
                 old = entry['events']
                 types = {e['Date']: e.get('DayType', 'weekday') for e in old}
                 types.update(entry.get('day_types', {}))
-                events = [make_event({k: e[k] for k in ('Date', 'Shift', 'Name', 'SourceCell')}, types)
-                          for e in old]
+                events = [make_event(e, types) for e in old]
                 _, counts = event_changes(old, events)
                 changed_hours += counts['changed']
                 entry['events'] = events
@@ -363,6 +364,10 @@ class CalendarPublisher:
         progress('בודק את חשבון היומנים')
         cloud = self.cloud_factory()
         cloud.check_resources(state)
+        for entry in months.values():
+            entry['events'] = [{**event, 'End': calendar_end(date.fromisoformat(event['Date']))}
+                               if event['Shift'] in NIGHT_SHIFTS else event
+                               for event in entry['events']]
         events = [e for month_key in sorted(months) for e in months[month_key]['events']]
         keys = dict(state.get('worker_keys', {}))
         for name in {e['Name'] for e in events}:

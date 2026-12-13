@@ -20,10 +20,16 @@ HEADERS = {'ת.מיון': 'ת.מיון', 'ת.מיון 1': 'ת.מיון', 'ת.מ�
            'כ.מיון': 'כונן מיון', 'כונן מיון': 'כונן מיון',
            'כ.שבץ': 'כונן שבץ', 'כונן שבץ': 'כונן שבץ'}
 BASE_SHIFTS = {'ת.מיון', 'ת.מיון 2', 'כונן מיון'}
+NIGHT_SHIFTS = set(HEADERS.values())
+FRIDAY_MORNING_LABELS = {'אטנדינג': 'אטנדינג', 'מחלקה': 'מחלקה', 'מיון': 'מיון',
+                         'ייעוצים': 'ייעוצים', 'ייעוצים מובילים': 'ייעוצים'}
+FRIDAY_MORNING_SHIFTS = set(FRIDAY_MORNING_LABELS.values())
+ALTERNATE_SHIFT = 'חלופי'
 POLICY = {'resident_weekday_start': 16, 'resident_friday_eve_start': 13,
           'resident_next_day_end': 10, 'senior_start': 15, 'senior_next_day_end': 8,
           'senior_friday_start': 13, 'senior_friday_next_day_end': 9,
-          'saturday_holiday_start': 9, 'saturday_holiday_next_day_end': 8}
+          'saturday_holiday_start': 9, 'saturday_holiday_next_day_end': 8,
+          'same_day_end': True}
 EMPTY_NAMES = {'', '-', '—', 'חסר', 'לא שובץ', 'לא שובצה', 'פנוי', 'nan', 'None'}
 
 
@@ -53,6 +59,51 @@ class WorkbookDuties:
     source_sha256: str
 
 
+def _monthly_daytime_records(rows, days, night_records, value, parse_day):
+    month_days = set(days)
+    fridays = {day for day in month_days if day.weekday() == 4}
+    nights = {(row['Date'], row['Name']) for row in night_records}
+    date_columns = {}
+    seen_fridays = set()
+    assignments = {}
+    for row in rows:
+        cells = {re.sub(r'\d', '', c.get('r')): c for c in row}
+        label_cell = cells.get('A')
+        if label_cell is None or label_cell.find('s:f', NS) is not None:
+            continue
+        label = clean(value(label_cell))
+        if label == 'תפקיד':
+            date_columns = {}
+            for col, cell in cells.items():
+                day = parse_day(value(cell))
+                if day in fridays:
+                    if day in seen_fridays:
+                        raise ValueError(f'יום שישי {day:%d/%m/%Y} מופיע יותר מפעם אחת בסידור החודשי.')
+                    seen_fridays.add(day)
+                if day in month_days:
+                    date_columns[col] = day
+            continue
+        friday_morning = label in FRIDAY_MORNING_LABELS
+        shift = label if label == ALTERNATE_SHIFT else FRIDAY_MORNING_LABELS.get(label)
+        if shift is None:
+            continue
+        for col, day in date_columns.items():
+            if friday_morning and day not in fridays:
+                continue
+            day_text = day.isoformat()
+            cell = cells.get(col)
+            for name in map(clean, re.split(r'[,\r\n]+', clean(value(cell)))):
+                if name in EMPTY_NAMES or (friday_morning and (day_text, name) in nights):
+                    continue
+                if any(char in name for char in '\t;/=') or name.startswith('#'):
+                    raise ValueError(f'שם לא חד-משמעי בתא {cell.get("r")}: {name}')
+                assignments[(day_text, shift, name)] = dict(Date=day_text, Shift=shift, Name=name,
+                                                            SourceCell=cell.get('r'))
+    if seen_fridays != fridays:
+        raise ValueError('לא נמצאו כל ימי שישי בגיליון הסידור החודשי.')
+    return list(assignments.values())
+
+
 def read_workbook(path: str | Path) -> WorkbookDuties:
     path = Path(path).resolve()
     if path.suffix.lower() not in {'.xlsx', '.xlsm'}:
@@ -65,8 +116,6 @@ def read_workbook(path: str | Path) -> WorkbookDuties:
         if sheet is None:
             raise ValueError('לא נמצא גיליון תורנויות בקובץ שנבחר.')
         rels = {r.get('Id'): r.get('Target') for r in ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))}
-        target = rels[sheet.get(RID)]
-        target = target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/' + target)
         strings = []
         if 'xl/sharedStrings.xml' in archive.namelist():
             strings = [''.join(t.text or '' for t in si.findall('.//s:t', NS))
@@ -87,7 +136,12 @@ def read_workbook(path: str | Path) -> WorkbookDuties:
                 raise ValueError(f'תא {cell.get("r")} מכיל שגיאת Excel: {raw}')
             return raw
 
-        rows = ET.fromstring(archive.read(target)).findall('.//s:sheetData/s:row', NS)
+        def sheet_rows(sheet):
+            target = rels[sheet.get(RID)]
+            path = target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/' + target)
+            return ET.fromstring(archive.read(path)).findall('.//s:sheetData/s:row', NS)
+
+        rows = sheet_rows(sheet)
         columns = None
         date_col = None
         header_number = 0
@@ -137,6 +191,11 @@ def read_workbook(path: str | Path) -> WorkbookDuties:
                     raise ValueError(f'שם לא חד-משמעי בתא {col}{row.get("r")}: {name}')
                 records.append(dict(Date=day.isoformat(), Shift=shift, Name=name,
                                     SourceCell=cell.get('r')))
+        if days:
+            month = days[0].strftime('%Y-%m')
+            monthly_sheet = next((s for s in sheets if clean(s.get('name')) == month), None)
+            if monthly_sheet is not None:
+                records.extend(_monthly_daytime_records(sheet_rows(monthly_sheet), days, records, value, parse_day))
     months = {d.strftime('%Y-%m') for d in days}
     if len(months) != 1:
         raise ValueError('גיליון תורנויות חייב להכיל חודש אחד בלבד.')
@@ -178,10 +237,19 @@ def holiday_day_types(month: str, rows: list[list[str]]) -> dict[str, str]:
     return result
 
 
+def calendar_end(day: date) -> str:
+    return utc_string(datetime.combine(day, time(23, 59), ZONE))
+
+
 def make_event(record: dict, day_types: dict[str, str], policy: dict | None = None) -> dict:
-    policy = {**POLICY, **(policy or {})}
     day = date.fromisoformat(record['Date'])
     kind = day_types.get(record['Date'], 'weekday')
+    shift = record['Shift']
+    if shift == ALTERNATE_SHIFT or shift in FRIDAY_MORNING_SHIFTS:
+        end_time = time(16) if shift == ALTERNATE_SHIFT else time(13, 30)
+        return {**record, 'Start': utc_string(datetime.combine(day, time(8), ZONE)),
+                'End': utc_string(datetime.combine(day, end_time, ZONE)), 'DayType': kind}
+    policy = {**POLICY, **(policy or {})}
     if day.weekday() == 5 or kind == 'holiday':
         hour, end_hour = policy['saturday_holiday_start'], policy['saturday_holiday_next_day_end']
     elif record['Shift'] in {'כונן מיון', 'כונן שבץ'}:
@@ -194,9 +262,11 @@ def make_event(record: dict, day_types: dict[str, str], policy: dict | None = No
         end_hour = policy['resident_next_day_end']
     else:
         raise ValueError('סוג תורנות לא מוכר: ' + record['Shift'])
+    # Only legacy pilot snapshots still need to reconstruct the original overnight end times.
+    end = (calendar_end(day) if policy['same_day_end'] else
+           utc_string(datetime.combine(day + timedelta(days=1), time(end_hour), ZONE)))
     return {**record, 'Start': utc_string(datetime.combine(day, time(hour), ZONE)),
-            'End': utc_string(datetime.combine(day + timedelta(days=1), time(end_hour), ZONE)),
-            'DayType': kind}
+            'End': end, 'DayType': kind}
 
 
 def event_changes(before: list[dict], after: list[dict]) -> tuple[list[dict], dict[str, int]]:
@@ -245,10 +315,13 @@ def render_calendar(name: str, events: list[dict], stamp: str, sequence: int, *,
     for row in sorted(events, key=lambda r: (r['Date'], r['Shift'], r['Name'])):
         if row['Name'] != name:
             continue
+        title = row['Shift'] + ' - ' + name
+        if row['Shift'] in FRIDAY_MORNING_SHIFTS:
+            title = 'שישי בבוקר - ' + title
         lines += ['BEGIN:VEVENT', 'UID:' + event_uid(row), 'DTSTAMP:' + stamp,
                   'LAST-MODIFIED:' + stamp, f'SEQUENCE:{sequence}',
                   'DTSTART:' + row['Start'], 'DTEND:' + row['End'],
-                  'SUMMARY:' + escape(('[בדיקה] ' if test_mode else '') + row['Shift'] + ' - ' + name),
+                  'SUMMARY:' + escape(('[בדיקה] ' if test_mode else '') + title),
                   'DESCRIPTION:' + escape('לפי הסידור הסופי שפורסם ב-NeuroShift.'),
                   'STATUS:CONFIRMED', 'TRANSP:TRANSPARENT', 'END:VEVENT']
     return '\r\n'.join(fold(line) for line in lines + ['END:VCALENDAR']) + '\r\n'

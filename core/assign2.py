@@ -111,6 +111,8 @@ ATTENDING_SHIFT = "\u05d0\u05d8\u05e0\u05d3\u05d9\u05e0\u05d2"
 KONEN_MION_SHIFT = "\u05db\u05d5\u05e0\u05df \u05de\u05d9\u05d5\u05df"
 YOEATZIM_SHIFT = "\u05d9\u05d9\u05e2\u05d5\u05e6\u05d9\u05dd \u05de\u05d5\u05d1\u05d9\u05dc\u05d9\u05dd"
 RESIDENT_NIGHT_SHIFTS = {"ת.מיון", "ת.מיון 2"}
+SANDWICH_PREFERENCE_RULE = "סנדוויצ'ים"
+POST_DUTY_REST_MARKERS = frozenset({"אחרי תורנות", "חלופי", "חופש"})
 FRIDAY_NIGHT_MORNING_SHIFT = {"ת.מיון": "מיון", "ת.מיון 2": "מחלקה"}
 FRIDAY_TOTAL_SHIFTS = {
     ATTENDING_SHIFT,
@@ -745,7 +747,9 @@ def _parse_optional_int_cell(value) -> int | None:
 
 
 def _norm_rule_text(value) -> str:
-    return str(value or "").replace("\u200f", "").replace("\u200e", "").replace("\xa0", " ").strip()
+    if value is None or pd.isna(value):
+        return ""
+    return str(value).replace("\u200f", "").replace("\u200e", "").replace("\xa0", " ").strip()
 
 
 def _rule_weekday(value) -> int | None:
@@ -777,7 +781,11 @@ def _rule_weekday(value) -> int | None:
     return mapping.get(text)
 
 
-def _parse_personal_rules(frame: pd.DataFrame) -> list[dict[str, object]]:
+def _parse_personal_rules(
+    frame: pd.DataFrame,
+    *,
+    worker_names: set[str] | None = None,
+) -> list[dict[str, object]]:
     if frame is None or frame.empty:
         return []
     normalized = frame.rename(columns={c: _norm_rule_text(c) for c in frame.columns})
@@ -788,9 +796,20 @@ def _parse_personal_rules(frame: pd.DataFrame) -> list[dict[str, object]]:
             "(legacy 'What' is accepted temporarily)"
         )
     rules: list[dict[str, object]] = []
-    for _, row in normalized.iterrows():
+    for row_number, (_, row) in enumerate(normalized.iterrows(), start=2):
         name = _norm_rule_text(row.get(name_col))
         shift = _norm_rule_text(row.get("שיבוץ"))
+        if shift == SANDWICH_PREFERENCE_RULE:
+            context = f"כללים אישיים row {row_number} ({name or 'missing שם'})"
+            if not name or (worker_names is not None and name not in worker_names):
+                raise ValueError(f"{context}: שם must match a worker in עובדים")
+            if _norm_rule_text(row.get("תנאי")) != "אם אפשר":
+                raise ValueError(f"{context}: use תנאי=אם אפשר for a sandwich preference")
+            if _norm_rule_text(row.get("איוש")) not in {"", "משמרת"} or any(
+                _norm_rule_text(row.get(column))
+                for column in ("מכסה מקסימלית בחודש", "מכסה מינימלית בחודש", "יום")
+            ):
+                raise ValueError(f"{context}: use איוש=משמרת and leave the quotas and יום blank")
         if not name or not shift:
             continue
         rules.append({
@@ -1131,6 +1150,26 @@ def _resident_actionable_sandwich_pairs_from_dates(
     ]
 
 
+def _resident_sandwich_preference_gain(
+    workers: set[str],
+    duty_dates: Mapping[str, set[date]],
+    first: tuple[str, date],
+    second: tuple[str, date],
+) -> int:
+    """Count the change in this month's pairs for the workers who opted in."""
+    gain = 0
+    for (name, old_date), (_, new_date) in ((first, second), (second, first)):
+        if name not in workers:
+            continue
+        before = duty_dates.get(name, set())
+        if new_date in before:
+            return 0
+        after = (before - {old_date}) | {new_date}
+        gain += len(_resident_sandwich_pairs_from_dates({name: after}))
+        gain -= len(_resident_sandwich_pairs_from_dates({name: before}))
+    return gain
+
+
 def _resident_requested_sandwich_endpoints_from_dates(
     by_name: Dict[str, Set[date]],
     preferred_night_requests: Mapping[tuple[str, date], int] | None,
@@ -1275,14 +1314,21 @@ def auto_assign(
     raw_personal_rules = tbl.get("personal_rules", pd.DataFrame())
     workers = tbl["workers"]
     worker_name_column = "שם" if "שם" in workers.columns else workers.columns[0]
+    known_worker_names = {_norm_rule_text(name) for name in workers[worker_name_column]}
     resident_night_limits = combined_resident_night_limits(
         raw_personal_rules,
         defaults=RESIDENT_NIGHT_MONTHLY_CAPS,
-        worker_names={_norm_rule_text(name) for name in workers[worker_name_column]},
+        worker_names=known_worker_names,
     )
     resident_night_monthly_caps = resident_night_limits.maximums
     resident_night_monthly_minimums = resident_night_limits.minimums
-    personal_rules = _parse_personal_rules(tbl.get("personal_rules", pd.DataFrame()))
+    parsed_personal_rules = _parse_personal_rules(raw_personal_rules, worker_names=known_worker_names)
+    sandwich_preference_workers = {
+        str(rule["name"]) for rule in parsed_personal_rules if rule["shift"] == SANDWICH_PREFERENCE_RULE
+    }
+    personal_rules = [
+        rule for rule in parsed_personal_rules if rule["shift"] != SANDWICH_PREFERENCE_RULE
+    ]
     logger.info("Combined monthly resident-night limits: minimums=%s maximums=%s", resident_night_monthly_minimums, resident_night_monthly_caps)
 
     # 1. clinic needs from hospital calendar -----------------------------
@@ -3297,7 +3343,6 @@ def auto_assign(
         _rebuild_daily_assignments_from_roster()
         _rebuild_night_state_from_roster()
         removed = 0
-        rest_only = {"אחרי תורנות", "חלופי", "חופש"}
         for name, rest_dates in list(blocked_next_day.items()):
             for d in sorted(rest_dates):
                 tomorrow_work = daily_assignments.get(d, {}).get(name, set())
@@ -3411,7 +3456,7 @@ def auto_assign(
                         continue
 
                 for shift in sorted(daily_assignments.get(d, {}).get(name, set())):
-                    if shift in rest_only:
+                    if shift in POST_DUTY_REST_MARKERS:
                         continue
                     if (
                         shift in RESIDENT_NIGHT_SHIFTS
@@ -5307,8 +5352,10 @@ def auto_assign(
         return objective.core.shift_type
 
     def _try_resident_priority_swap(stage: str, max_evaluations: int = 60) -> bool:
-        """Try a legal two-resident swap that improves one protected stage."""
-        before = _resident_priority_metrics()
+        """Try an improving two-resident swap under the selected objective."""
+        prefer_sandwiches = stage == "sandwich_preference"
+        before_objective = _resident_night_objective() if prefer_sandwiches else None
+        before = before_objective.core if before_objective is not None else _resident_priority_metrics()
         rows = roster[roster["Shift"].isin(RESIDENT_NIGHT_SHIFTS)].copy()
         if rows.empty:
             return False
@@ -5399,6 +5446,26 @@ def auto_assign(
                         potential_gain = abs(sandwich_counts[a_name] - sandwich_counts[b_name])
                         if potential_gain < 2:
                             continue
+                elif prefer_sandwiches:
+                    if (
+                        a_shift != b_shift or a_date == b_date
+                        or not (a_name in sandwich_preference_workers or b_name in sandwich_preference_workers)
+                        or _preferred_night_strength(a_name, a_date)
+                        or _preferred_night_strength(b_name, b_date)
+                    ):
+                        continue
+                    old_assignments = ((a_name, a_date), (b_name, b_date))
+                    if any(
+                        d.weekday() == 4
+                        and _has_shift(daily_assignments, d, name, FRIDAY_NIGHT_MORNING_SHIFT[a_shift])
+                        for name, d in old_assignments
+                    ):
+                        continue
+                    potential_gain = _resident_sandwich_preference_gain(
+                        sandwich_preference_workers, resident_night_dates_by_name, *old_assignments,
+                    )
+                    if potential_gain <= 0:
+                        continue
                 elif stage == "shift_type":
                     if a_shift == b_shift:
                         continue
@@ -5461,17 +5528,31 @@ def auto_assign(
                 _restore_resident_assignments(snapshot)
                 continue
 
+            if prefer_sandwiches and any(
+                not _personal_under_max(name, shift, d)
+                or daily_assignments.get(d + timedelta(days=1), {}).get(name, set()) - POST_DUTY_REST_MARKERS
+                for name, shift, d in ((b_name, a_shift, a_date), (a_name, b_shift, b_date))
+            ):
+                _restore_resident_assignments(snapshot)
+                continue
+
             roster.at[a_idx, "Assigned"] = _write_name_list(_assigned_names(a_idx) + [b_name])
             roster.at[b_idx, "Assigned"] = _write_name_list(_assigned_names(b_idx) + [a_name])
             _rebuild_daily_assignments_from_roster()
             _rebuild_night_state_from_roster()
             _rebuild_live_counters_from_roster()
-            after = _resident_priority_metrics()
-            distribution_total_unchanged = (
-                stage != "sandwich_distribution"
-                or after.sandwich_total == before.sandwich_total
-            )
-            if distribution_total_unchanged and _resident_stage_improves(before, after, stage):
+            if before_objective is not None:
+                after_objective = _resident_night_objective()
+                after = after_objective.core
+                improves = after_objective == before_objective
+            else:
+                after = _resident_priority_metrics()
+                distribution_total_unchanged = (
+                    stage != "sandwich_distribution"
+                    or after.sandwich_total == before.sandwich_total
+                )
+                improves = distribution_total_unchanged and _resident_stage_improves(before, after, stage)
+            if improves:
                 logger.info(
                     "resident %s swap: %s %s %s <-> %s %s %s metrics %s -> %s",
                     stage,
@@ -10434,6 +10515,8 @@ def auto_assign(
             absolute_final_rotation_restores,
         )
     _apply_combined_night_minimums()
+    if sandwich_preference_workers & active_resident_night_names:
+        _repair_resident_priority_swaps("sandwich_preference", max_steps=8, max_evaluations=120)
     _rebuild_live_counters_from_roster()
     for name, target in friday_morning_targets.items():
         count = senior_friday_day_counts[name]

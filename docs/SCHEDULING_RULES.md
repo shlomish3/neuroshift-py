@@ -30,15 +30,21 @@ only the selected month's events and preserves other months and personal links.
 Resource access checks accept NeuroShift ownership plus the user's existing
 `shlomi9994@gmail.com` editor access; other users/public/domain sharing remain blocked.
 
-Calendar hours confirmed by the user on 2026-11-02 (Asia/Jerusalem): both resident
-night types start at 16:00 Sunday-Thursday, 13:00 Fridays/holiday eves, and 09:00
-Saturdays/full holidays (חופש). Weekday/Friday/eve resident duties end at 10:00 the
-next day; Saturday/full-holiday resident duties end at 08:00 the next day. Senior
-כונן מיון and כ.שבץ use 15:00-08:00 on ordinary Sunday-Thursday and weekday eves,
-13:00-09:00 on Fridays, and 09:00-08:00 on Saturdays/full holidays. Full-holiday
-hours override Friday hours. Informational holidays do not change hours.
+Personal calendar night events end at 23:59 on their start date in Asia/Jerusalem,
+including previously published events. Keep event titles and subscription URLs.
+Both resident night types start at 16:00 Sunday-Thursday, 13:00 Fridays/holiday
+eves, and 09:00 Saturdays/full holidays (חופש). Senior כונן מיון and כ.שבץ start
+at 15:00 on ordinary Sunday-Thursday and weekday eves, 13:00 on Fridays, and
+09:00 on Saturdays/full holidays. Full holidays override Friday hours.
+Informational holidays do not change hours. This cutoff is for calendar exports.
 The calendar pilot also imports populated כ.שבץ cells from the final duty sheet;
 this does not add a new generated duty or alter any scheduler assignment.
+Normal GUI publishing also includes Friday morning אטנדינג, מחלקה, מיון and
+ייעוצים assignments from the finalized monthly roster tab, 08:00–13:30. If a
+worker has a night duty or on-call shift that Friday, publish their night events
+only. This applies to actual Fridays and keeps all existing subscription links.
+The monthly roster's `חלופי` row also feeds personal calendars. Publish these
+events on the assigned date, 08:00–16:00 Israel time, alongside any other events.
 
 ## General Precedence
 
@@ -140,6 +146,16 @@ A sandwich is an alternating-night pair for the same resident on dates `D` and `
 - Residual history must never worsen the protected core or preferred-request coverage/distribution. Deterministic jitter/name ordering is used only after both are equal.
 - When several movable assignments provide the same historical total compensation, examine non-requested assignments before requested assignments. A requested assignment may be displaced only when no legal equally balanced alternative is found.
 - If the history/recency tie-break displaces a seeded preferred date, record that exact stage and the alternate date received by the resident instead of emitting an untracked-removal diagnostic.
+
+For a standing resident sandwich preference, add a separate row in
+`כללים אישיים` with the worker's exact `שם`, `שיבוץ=סנדוויצ'ים`,
+`איוש=משמרת`, and `תנאי=אם אפשר`. Leave both monthly quotas and `יום` blank.
+Remove the row to turn it off. At the end of balancing, the scheduler checks
+legal swaps of the same resident shift type on different dates. A swap must
+give the opted-in workers more pairs within the current month while preserving
+the full balancing result, preferred dates, fixed and mandatory assignments,
+and next-day rest. The setting does not increase the protected sandwich total
+or introduce duties, and paired requests for specific dates remain separate.
 
 ### Active and New Workers
 

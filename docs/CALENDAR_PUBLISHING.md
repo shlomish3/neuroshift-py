@@ -9,6 +9,9 @@ window's header. Restart an already-open app after a code update.
 2. In **יומנים אישיים**, choose that workbook and click **תצוגה מקדימה**.
 3. Review the detected month, names, roles and start/end dates. Filter by worker
    or show changes only. Added, removed and changed-hour events are distinguished.
+   Night-duty calendar events end at 23:59 on their start date in Israel time.
+   Friday morning events run 08:00–13:30 and appear in the same preview.
+   `חלופי` events run 08:00–16:00 on the dates shown in the monthly roster.
 4. Click **פרסום היומנים** to publish that exact preview. A changed source file
    or a newer publication requires a fresh preview. Repeating an unchanged
    publication does not deploy a new version or create duplicates.
@@ -37,9 +40,8 @@ Google to retrieve an external calendar immediately.
 Version 6 uses the user's exact short name format, for example
 `Neuroshift - שמואל` and `Neuroshift - פרץ`, in both standard `NAME` and
 legacy `X-WR-CALNAME` fields, plus calendar-level descriptions. All 18 URLs and
-94 duty identities are preserved. Friday כונן מיון and כונן שבץ use 13:00-09:00
-the following day; full holidays retain the 09:00-08:00 override. The four
-November כונן מיון Friday events were updated, with all other hours preserved.
+94 duty identities were preserved. Friday כונן מיון and כונן שבץ start at 13:00,
+with a 09:00 start on full holidays. Earlier versions used next-morning end times.
 Names deliberately omit the month so the permanent subscription spans months.
 The links tab shows this name and provides **העתקת שם היומן** as a fallback.
 
@@ -75,6 +77,11 @@ Naming references: [RFC 7986 NAME](https://www.rfc-editor.org/rfc/rfc7986.html#s
   with read-only scope. Existing holiday helpers handle full holidays, explicit
   and inferred eves, informational dates and `חופש ללא ערב חג`. No scheduling
   engine, availability table, capability optimization or roster generation runs.
+- Friday morning assignments (`אטנדינג`, `מחלקה`, `מיון`, `ייעוצים`) come from the
+  `YYYY-MM` roster tab. Publish them only on actual Fridays. If a worker has a
+  night duty or on-call assignment that Friday, publish only their night events.
+- `חלופי` entries come from their own row in the same monthly roster tab. They
+  are published on any day and can appear alongside other calendar events.
 - Publishing replaces the selected month's events, preserving other published
   months. Removed workers keep valid empty feeds when no duties remain. Worker
   links and unchanged-duty UIDs persist; changed times advance event revisions.

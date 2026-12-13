@@ -12,12 +12,12 @@ from zipfile import ZipFile
 
 from core.calendar_publisher import (CalendarPublisher, StateStore, published_months,
                                      GoogleCalendarCloud, OWNER, SHEET_TITLE)
-from core.personal_calendars import (event_uid, holiday_day_types, local_string,
+from core.personal_calendars import (ALTERNATE_SHIFT, FRIDAY_MORNING_SHIFTS, event_uid, holiday_day_types, local_string,
                                     make_event, read_workbook, render_calendar,
                                     calendar_name, calendar_filename, escape)
 
 
-def write_fixture(path, month='2026-12', *, replace=None, stroke=False, numeric=False):
+def write_fixture(path, month='2026-12', *, replace=None, stroke=False, numeric=False, daytime=None):
     ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     sheet = ET.Element('worksheet', xmlns=ns)
     data = ET.SubElement(sheet, 'sheetData')
@@ -44,10 +44,24 @@ def write_fixture(path, month='2026-12', *, replace=None, stroke=False, numeric=
     workbook = ('<workbook xmlns="' + ns + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
                 '<sheets><sheet name="תורנויות" sheetId="1" r:id="rId1"/></sheets></workbook>')
     relationships = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'
+    if daytime is not None:
+        workbook = workbook.replace('</sheets>', f'<sheet name="{month}" sheetId="2" r:id="rId2"/></sheets>')
+        relationships = relationships.replace('</Relationships>',
+            '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>')
+        monthly = ET.Element('worksheet', xmlns=ns)
+        data = ET.SubElement(monthly, 'sheetData')
+        for day in range(1, monthrange(year, number)[1] + 1):
+            d = date(year, number, day)
+            base = day * 6
+            row(base, {'A': 'תפקיד', 'B': d.strftime('%d/%m/%Y')})
+            for offset, (role, names) in enumerate(daytime.get(day, {}).items(), 1):
+                row(base + offset, {'A': role, 'B': names})
     with ZipFile(path, 'w') as archive:
         archive.writestr('xl/workbook.xml', workbook)
         archive.writestr('xl/_rels/workbook.xml.rels', relationships)
         archive.writestr('xl/worksheets/sheet1.xml', ET.tostring(sheet))
+        if daytime is not None:
+            archive.writestr('xl/worksheets/sheet2.xml', ET.tostring(monthly))
 
 
 class FakeCloud:
@@ -122,7 +136,63 @@ class CalendarPublisherTests(unittest.TestCase):
         self.assertEqual(len(strokes), 1)
         self.assertEqual(strokes[0]['Date'], '2026-12-01')
         self.assertEqual(local_string(strokes[0]['Start']), '01/12/2026 15:00')
-        self.assertEqual(local_string(strokes[0]['End']), '02/12/2026 08:00')
+        self.assertEqual(local_string(strokes[0]['End']), '01/12/2026 23:59')
+
+    def test_friday_mornings_publish_once_and_yield_to_same_day_night_duties(self):
+        write_fixture(self.path, replace={4: {'G': 'תמר'}}, daytime={
+            4: {'אטנדינג': 'בכיר', 'מחלקה': 'גל, דנה, דנה, נטע',
+                'מיון': 'אור', 'ייעוצים מובילים': 'תמר, נועה'},
+            5: {'מחלקה': 'דנה'},
+            11: {'מיון': 'תמר'},
+        })
+        preview = self.publisher.preview(self.path)
+        morning = [event for event in preview.events if event['Shift'] in FRIDAY_MORNING_SHIFTS]
+        self.assertEqual({(e['Date'], e['Shift'], e['Name']) for e in morning}, {
+            ('2026-12-04', 'מחלקה', 'דנה'), ('2026-12-04', 'מחלקה', 'נטע'),
+            ('2026-12-04', 'ייעוצים', 'נועה'), ('2026-12-11', 'מיון', 'תמר'),
+        })
+        self.assertEqual(len(preview.events), 98)
+        self.assertTrue(self.publisher.publish(preview).verified)
+        state = self.store.read()
+        feed = self.cloud.payload[state['worker_keys']['דנה']]
+        self.assertIn('DTSTART:20261204T060000Z', feed)
+        self.assertIn('DTEND:20261204T113000Z', feed)
+        self.assertIn('SUMMARY:[בדיקה] שישי בבוקר - מחלקה - דנה', feed)
+        self.assertEqual(local_string(morning[0]['End']), '04/12/2026 13:30')
+        friday_night = self.cloud.payload['permanent-key']
+        self.assertIn('SUMMARY:[בדיקה] ת.מיון - אור', friday_night)
+        self.assertNotIn('שישי בבוקר', friday_night)
+        self.assertFalse(self.publisher.publish(self.publisher.preview(self.path)).changed)
+
+        january_path = self.folder / 'january.xlsx'
+        write_fixture(january_path, '2027-01', daytime={1: {'ייעוצים': 'דנה'}})
+        self.assertTrue(self.publisher.publish(self.publisher.preview(january_path)).verified)
+        later = self.store.read()
+        self.assertEqual(later['feeds'], state['feeds'])
+        self.assertEqual(later['calendar_months']['2026-12'], state['calendar_months']['2026-12'])
+        feed = self.cloud.payload[later['worker_keys']['דנה']]
+        self.assertIn('DTSTART:20261204T060000Z', feed)
+        self.assertIn('DTSTART:20270101T060000Z', feed)
+
+    def test_alternate_events_publish_on_any_day_with_their_own_hours(self):
+        write_fixture(self.path, '2027-07', daytime={
+            2: {'חלופי': 'אור, דנה, דנה', 'מחלקה': 'אור, דנה'},
+            5: {'חלופי': 'דנה'},
+        })
+        preview = self.publisher.preview(self.path)
+        alternate = [event for event in preview.events if event['Shift'] == ALTERNATE_SHIFT]
+        self.assertEqual({(e['Date'], e['Name']) for e in alternate}, {
+            ('2027-07-02', 'אור'), ('2027-07-02', 'דנה'), ('2027-07-05', 'דנה'),
+        })
+        self.assertEqual(len(alternate), 3)
+        self.assertTrue(self.publisher.publish(preview).verified)
+        state = self.store.read()
+        feed = self.cloud.payload[state['worker_keys']['דנה']]
+        self.assertIn('SUMMARY:[בדיקה] חלופי - דנה', feed)
+        self.assertIn('DTSTART:20270702T050000Z\r\nDTEND:20270702T130000Z', feed)
+        self.assertIn('DTSTART:20270705T050000Z\r\nDTEND:20270705T130000Z', feed)
+        self.assertIn('SUMMARY:[בדיקה] שישי בבוקר - מחלקה - דנה', feed)
+        self.assertFalse(self.publisher.publish(self.publisher.preview(self.path)).changed)
 
     def test_canonical_holidays_eves_information_and_no_eve_exception(self):
         types = holiday_day_types('2026-09', [['תאריך', 'חג', 'סוג'],
@@ -135,7 +205,7 @@ class CalendarPublisherTests(unittest.TestCase):
         row = dict(Date='2026-09-21', Shift='כונן שבץ', Name='בכיר', SourceCell='G24')
         event = make_event(row, types)
         self.assertEqual(local_string(event['Start']), '21/09/2026 09:00')
-        self.assertEqual(local_string(event['End']), '22/09/2026 08:00')
+        self.assertEqual(local_string(event['End']), '21/09/2026 23:59')
 
     def test_reassignment_and_cancellation_show_additions_and_removals(self):
         original = self.publisher.preview(self.path)
@@ -165,7 +235,8 @@ class CalendarPublisherTests(unittest.TestCase):
     def test_month_publish_preserves_other_months_and_personal_links(self):
         november = make_event(dict(Date='2026-11-03', Shift='ת.מיון', Name='אור', SourceCell='D6'), {})
         state = self.store.read()
-        state['calendar_months'] = {'2026-11': {'events': [november]}}
+        old_november = {**november, 'End': '20261104T080000Z'}
+        state['calendar_months'] = {'2026-11': {'events': [old_november]}}
         self.store.write(state)
         preview = self.publisher.preview(self.path)
         result = self.publisher.publish(preview)
@@ -176,6 +247,8 @@ class CalendarPublisherTests(unittest.TestCase):
         self.assertEqual(final['calendar_months']['2026-11']['events'], [november])
         text = self.cloud.payload['permanent-key']
         self.assertIn('UID:' + event_uid(november), text)
+        self.assertIn('SUMMARY:[בדיקה] ת.מיון - אור', text)
+        self.assertIn('DTEND:20261103T215900Z', text)
         self.assertEqual(text.count('BEGIN:VEVENT'), 32)
         self.assertEqual(len(self.cloud.uploaded), 94)
 
@@ -350,15 +423,15 @@ class CalendarPublisherTests(unittest.TestCase):
             record = dict(Date='2026-11-06', Shift=shift, Name='בכיר', SourceCell='F9')
             event = make_event(record, {})
             self.assertEqual(local_string(event['Start']), '06/11/2026 13:00')
-            self.assertEqual(local_string(event['End']), '07/11/2026 09:00')
+            self.assertEqual(local_string(event['End']), '06/11/2026 23:59')
             holiday = make_event(record, {'2026-11-06': 'holiday'})
             self.assertEqual(local_string(holiday['Start']), '06/11/2026 09:00')
-            self.assertEqual(local_string(holiday['End']), '07/11/2026 08:00')
+            self.assertEqual(local_string(holiday['End']), '06/11/2026 23:59')
             weekday_eve = make_event({**record, 'Date': '2026-11-05'}, {'2026-11-05': 'eve'})
             self.assertEqual(local_string(weekday_eve['Start']), '05/11/2026 15:00')
-            self.assertEqual(local_string(weekday_eve['End']), '06/11/2026 08:00')
+            self.assertEqual(local_string(weekday_eve['End']), '05/11/2026 23:59')
         resident = make_event(dict(Date='2026-11-06', Shift='ת.מיון', Name='אור', SourceCell='D9'), {})
-        self.assertEqual(local_string(resident['End']), '07/11/2026 10:00')
+        self.assertEqual(local_string(resident['End']), '06/11/2026 23:59')
 
     def test_settings_refresh_changes_only_on_call_friday_times(self):
         self.publisher.publish(self.publisher.preview(self.path))

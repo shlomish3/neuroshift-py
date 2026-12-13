@@ -66,16 +66,23 @@ Both resident types use the same policy; `ת.מיון` is the workbook's first d
 
 | Duty | Starts | Ends |
 | --- | --- | --- |
-| Resident, Sunday-Thursday | 16:00 | Next day 10:00 |
-| Resident, Friday or ערב חג | 13:00 | Next day 10:00 |
-| Resident, Saturday or full holiday marked חופש | 09:00 | Next day 08:00 |
-| כונן מיון / כונן שבץ, ordinary Sunday-Thursday and weekday eves | 15:00 | Next day 08:00 |
-| כונן מיון / כונן שבץ, Fridays | 13:00 | Next day 09:00 |
-| כונן מיון / כונן שבץ, Saturday or full holiday marked חופש | 09:00 | Next day 08:00 |
+| Resident, Sunday-Thursday | 16:00 | 23:59 same day |
+| Resident, Friday or ערב חג | 13:00 | 23:59 same day |
+| Resident, Saturday or full holiday marked חופש | 09:00 | 23:59 same day |
+| כונן מיון / כונן שבץ, ordinary Sunday-Thursday and weekday eves | 15:00 | 23:59 same day |
+| כונן מיון / כונן שבץ, Fridays | 13:00 | 23:59 same day |
+| כונן מיון / כונן שבץ, Saturday or full holiday marked חופש | 09:00 | 23:59 same day |
 
-The Saturday/full-holiday 09:00-08:00 correction and כ.שבץ support supersede the
-initial timing rules. These are calendar-export hours only, not a scheduler change.
-The later Friday on-call correction supersedes its original 15:00-08:00 rule.
+These are calendar-export hours only. The 23:59 cutoff applies to all duty types
+in personal subscriptions and preserves event titles and links.
+Version 8 applied it to 191 November/December 2026 events on the same 18 links.
+A live readback verified the cutoff and preserved event titles, start times and UIDs.
+Version 9 published 21 Friday morning assignments at 08:00–13:30 from those
+final workbooks, suppressing mornings covered by the same worker's night duty.
+The 191 night events were preserved. All 19 feeds and the private Sheet were
+verified, including one new link for a worker with only Friday morning work.
+Version 10 added 20 `חלופי` events at 08:00–16:00. All 19 existing URLs and
+232 events were verified against the saved publication and private Sheet.
 
 November holiday data was read from the live `חגים` Sheet. The only November
 entry is 09/11/2026 סיגד, סוג=מידע; it keeps normal weekday hours. The pilot is
@@ -145,3 +152,10 @@ no worker directory. Holders of a valid link can read that worker's duties.
   and anonymous checks continued through purpose-built Google APIs/HTTP requests.
 
 The initial documentation research remains in [CALENDAR_FEASIBILITY.md](CALENDAR_FEASIBILITY.md).
+
+On 2026-11-26 a separate Apps Script deployment was verified with two synthetic
+events for the iPhone month-view comparison. Both start at 16:00 Israel time.
+December 8 ends at 23:59 and December 15 ends at 02:00 on December 16.
+The test link and deployment state are saved in ignored
+`.calendar-pilot/iphone-midnight-test.json`. On the test iPhone, 23:59 showed in one
+month-view square and 02:00 showed across two.
